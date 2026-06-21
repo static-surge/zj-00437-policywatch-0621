@@ -1,0 +1,309 @@
+from typing import List, Dict, Tuple, Optional
+from collections import defaultdict
+from datetime import date
+from models import (
+    Policy,
+    Patient,
+    PharmacyRecord,
+    DrugInfo,
+    Institution,
+    AnnualAccumulation,
+    SingleCalculationResult,
+    RecordStatus,
+    InsuranceTier,
+    DiseaseRecord,
+)
+
+
+class ReimbursementEngine:
+    def __init__(
+        self,
+        policy: Policy,
+        drugs: Dict[str, DrugInfo],
+        institutions: Dict[str, Institution],
+    ):
+        self.policy = policy
+        self.drugs = drugs
+        self.institutions = institutions
+        self.annual_accumulations: Dict[Tuple[str, int], AnnualAccumulation] = {}
+
+    def _get_tier(self, patient: Patient) -> Optional[InsuranceTier]:
+        return self.policy.tiers.get(patient.insurance_tier)
+
+    def _get_accumulation(self, patient_id: str, year: int) -> AnnualAccumulation:
+        key = (patient_id, year)
+        if key not in self.annual_accumulations:
+            self.annual_accumulations[key] = AnnualAccumulation(
+                patient_id=patient_id, year=year
+            )
+        return self.annual_accumulations[key]
+
+    def _get_institution_level(self, institution_id: str) -> str:
+        inst = self.institutions.get(institution_id)
+        return inst.level if inst else "secondary"
+
+    def _get_level_rate(self, tier: InsuranceTier, level: str) -> float:
+        level_map = {
+            "primary": tier.reimbursement_rate_primary,
+            "secondary": tier.reimbursement_rate_secondary,
+            "tertiary": tier.reimbursement_rate_tertiary,
+        }
+        return level_map.get(level, tier.reimbursement_rate_secondary)
+
+    def _is_separate_pay(self, drug_code: str, tier: InsuranceTier) -> bool:
+        return drug_code in tier.separate_pay_drugs
+
+    def calculate_single_record(
+        self,
+        record: PharmacyRecord,
+        patient: Patient,
+    ) -> SingleCalculationResult:
+        result = SingleCalculationResult(
+            patient_id=patient.patient_id,
+            record_id=record.record_id,
+            policy_name=self.policy.name,
+            total_amount=record.total_amount,
+            self_amount=0.0,
+            fund_amount=0.0,
+            deductible_applied=0.0,
+            rate_applied=0.0,
+        )
+
+        try:
+            tier = self._get_tier(patient)
+            if tier is None:
+                result.self_amount = record.total_amount
+                result.error_msg = f"未找到参保类型 {patient.insurance_tier} 的政策配置"
+                result.calculation_path = "全额自付（无政策配置）"
+                return result
+
+            if record.is_refund and record.related_record_id:
+                orig_result = self._reverse_calculate(record)
+                result.self_amount = orig_result.self_amount
+                result.fund_amount = orig_result.fund_amount
+                result.calculation_path = "退费冲正（关联原记录）"
+                return result
+
+            drug = self.drugs.get(record.drug_code)
+            if drug is None or not drug.is_insured:
+                result.self_amount = record.total_amount
+                result.calculation_path = "全额自付（非医保药品）"
+                return result
+
+            inst_level = self._get_institution_level(record.institution_id)
+            year = record.transaction_date.year
+            accum = self._get_accumulation(patient.patient_id, year)
+
+            active_diseases = patient.get_active_diseases(record.transaction_date)
+            has_special_op = patient.has_special_outpatient(record.transaction_date)
+
+            disease_match = None
+            if record.disease_code:
+                for d in active_diseases:
+                    if d.disease_code == record.disease_code:
+                        disease_match = d
+                        break
+
+            calc_path = []
+
+            if self._is_separate_pay(record.drug_code, tier):
+                sep_rate = tier.separate_pay_rate
+                result.rate_applied = sep_rate
+                fund = record.total_amount * sep_rate
+                result.fund_amount = fund
+                result.self_amount = record.total_amount - fund
+                accum.separate_pay_fund += fund
+                calc_path.append(f"单独支付（比例{sep_rate:.0%}）")
+                result.calculation_path = " | ".join(calc_path)
+                self._update_accumulation(accum, record, result)
+                return result
+
+            if has_special_op and disease_match and disease_match.special_outpatient:
+                special_deduct_remaining = max(
+                    0.0, tier.outpatient_special_deductible - accum.deductible_reached
+                )
+                special_rate = tier.outpatient_special_rate
+                special_limit_remaining = max(
+                    0.0, tier.outpatient_special_limit - accum.special_fund_paid
+                )
+
+                deductible_amount = min(special_deduct_remaining, record.total_amount)
+                result.deductible_applied = deductible_amount
+
+                remaining_after_deduct = record.total_amount - deductible_amount
+                calc_base = remaining_after_deduct
+
+                potential_fund = calc_base * special_rate
+                actual_fund = min(potential_fund, special_limit_remaining)
+
+                result.rate_applied = special_rate
+                result.fund_amount = actual_fund
+                result.self_amount = record.total_amount - actual_fund
+
+                if special_limit_remaining <= potential_fund:
+                    result.limit_hit = True
+
+                accum.deductible_reached += deductible_amount
+                accum.special_fund_paid += actual_fund
+                calc_path.append(
+                    f"门诊特殊病种（起付线${deductible_amount:.2f}，比例{special_rate:.0%}"
+                )
+                if result.limit_hit:
+                    calc_path[-1] += "，触达限额"
+                calc_path[-1] += "）"
+                result.calculation_path = " | ".join(calc_path)
+                self._update_accumulation(accum, record, result)
+                return result
+
+            general_deduct_remaining = max(
+                0.0, tier.deductible - accum.deductible_reached
+            )
+            level_rate = self._get_level_rate(tier, inst_level)
+            annual_limit_remaining = max(
+                0.0, tier.annual_limit - accum.fund_paid
+            )
+
+            deductible_amount = min(general_deduct_remaining, record.total_amount)
+            result.deductible_applied = deductible_amount
+
+            remaining_after_deduct = record.total_amount - deductible_amount
+            calc_base = remaining_after_deduct
+
+            potential_fund = calc_base * level_rate
+            actual_fund = min(potential_fund, annual_limit_remaining)
+
+            result.rate_applied = level_rate
+            result.fund_amount = actual_fund
+            result.self_amount = record.total_amount - actual_fund
+
+            if annual_limit_remaining <= potential_fund:
+                result.limit_hit = True
+
+            accum.deductible_reached += deductible_amount
+            calc_path.append(
+                f"普通门诊（起付线${deductible_amount:.2f}，比例{level_rate:.0%}"
+            )
+            if result.limit_hit:
+                calc_path[-1] += "，触达年度限额"
+            calc_path[-1] += f"，机构等级：{inst_level}）"
+            result.calculation_path = " | ".join(calc_path)
+            self._update_accumulation(accum, record, result)
+            return result
+
+        except Exception as e:
+            result.self_amount = record.total_amount
+            result.error_msg = f"计算异常: {str(e)}"
+            result.calculation_path = "全额自付（计算错误）"
+            return result
+
+    def _update_accumulation(
+        self,
+        accum: AnnualAccumulation,
+        record: PharmacyRecord,
+        result: SingleCalculationResult,
+    ):
+        multiplier = -1.0 if record.is_refund else 1.0
+        accum.total_amount += record.total_amount * multiplier
+        accum.fund_paid += result.fund_amount * multiplier
+        accum.self_paid += result.self_amount * multiplier
+
+        inst_id = record.institution_id
+        accum.institution_totals[inst_id] = (
+            accum.institution_totals.get(inst_id, 0.0)
+            + record.total_amount * multiplier
+        )
+        accum.institution_fund[inst_id] = (
+            accum.institution_fund.get(inst_id, 0.0)
+            + result.fund_amount * multiplier
+        )
+
+    def _reverse_calculate(
+        self, refund_record: PharmacyRecord
+    ) -> SingleCalculationResult:
+        return SingleCalculationResult(
+            patient_id=refund_record.patient_id,
+            record_id=refund_record.record_id,
+            policy_name=self.policy.name,
+            total_amount=refund_record.total_amount,
+            self_amount=-refund_record.self_amount,
+            fund_amount=-refund_record.fund_amount,
+            deductible_applied=0.0,
+            rate_applied=0.0,
+            calculation_path="退费冲正（反向）",
+        )
+
+    def calculate_patient(
+        self, patient: Patient, records: List[PharmacyRecord]
+    ) -> Dict[str, SingleCalculationResult]:
+        sorted_records = sorted(records, key=lambda r: r.transaction_date)
+        results: Dict[str, SingleCalculationResult] = {}
+
+        for record in sorted_records:
+            year = record.transaction_date.year
+            accum = self._get_accumulation(patient.patient_id, year)
+            result = self.calculate_single_record(record, patient)
+            results[record.record_id] = result
+
+            if record.is_refund:
+                related_id = record.related_record_id
+                if related_id and related_id in results:
+                    orig = results[related_id]
+                    pass
+
+        return results
+
+    def calculate_all(
+        self,
+        patients: Dict[str, Patient],
+        records: List[PharmacyRecord],
+    ) -> Dict[str, Dict[str, SingleCalculationResult]]:
+        records_by_patient: Dict[str, List[PharmacyRecord]] = defaultdict(list)
+        for r in records:
+            records_by_patient[r.patient_id].append(r)
+
+        all_results: Dict[str, Dict[str, SingleCalculationResult]] = {}
+        for pid, patient in patients.items():
+            if pid in records_by_patient:
+                all_results[pid] = self.calculate_patient(
+                    patient, records_by_patient[pid]
+                )
+        return all_results
+
+    def reset_accumulations(self):
+        self.annual_accumulations = {}
+
+
+class DualPolicySimulator:
+    def __init__(
+        self,
+        old_policy: Policy,
+        new_policy: Policy,
+        drugs: Dict[str, DrugInfo],
+        institutions: Dict[str, Institution],
+    ):
+        self.old_engine = ReimbursementEngine(old_policy, drugs, institutions)
+        self.new_engine = ReimbursementEngine(new_policy, drugs, institutions)
+        self.patients: Dict[str, Patient] = {}
+        self.records: List[PharmacyRecord] = []
+
+    def load_data(
+        self,
+        patients: Dict[str, Patient],
+        records: List[PharmacyRecord],
+    ):
+        self.patients = patients
+        self.records = records
+
+    def run_simulation(
+        self,
+    ) -> Tuple[
+        Dict[str, Dict[str, SingleCalculationResult]],
+        Dict[str, Dict[str, SingleCalculationResult]],
+    ]:
+        self.old_engine.reset_accumulations()
+        self.new_engine.reset_accumulations()
+
+        old_results = self.old_engine.calculate_all(self.patients, self.records)
+        new_results = self.new_engine.calculate_all(self.patients, self.records)
+
+        return old_results, new_results

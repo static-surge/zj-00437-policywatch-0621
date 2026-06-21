@@ -1,0 +1,258 @@
+from dataclasses import dataclass, field
+from typing import Optional, List, Dict, Tuple
+from datetime import date, datetime
+from enum import Enum
+
+
+class InsuranceType(str, Enum):
+    EMPLOYEE = "职工"
+    RESIDENT = "居民"
+
+
+class Gender(str, Enum):
+    MALE = "男"
+    FEMALE = "女"
+
+
+class RecordStatus(str, Enum):
+    NORMAL = "正常"
+    REFUND = "退费冲正"
+    ADJUSTMENT = "调整"
+
+
+@dataclass
+class InsuranceTier:
+    insurance_type: InsuranceType
+    name: str
+    deductible: float = 0.0
+    reimbursement_rate_primary: float = 0.7
+    reimbursement_rate_secondary: float = 0.6
+    reimbursement_rate_tertiary: float = 0.5
+    annual_limit: float = 0.0
+    separate_pay_drugs: List[str] = field(default_factory=list)
+    separate_pay_rate: float = 0.0
+    outpatient_special_deductible: float = 0.0
+    outpatient_special_rate: float = 0.7
+    outpatient_special_limit: float = 0.0
+
+
+@dataclass
+class Policy:
+    policy_id: str
+    name: str
+    effective_date: date
+    tiers: Dict[str, InsuranceTier] = field(default_factory=dict)
+    disease_catalog: Dict[str, Dict] = field(default_factory=dict)
+    general_outpatient_rate: float = 0.5
+    general_outpatient_limit: float = 0.0
+    special_drugs: List[str] = field(default_factory=list)
+    chronic_drugs: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DiseaseRecord:
+    disease_code: str
+    disease_name: str
+    record_date: date
+    end_date: Optional[date] = None
+    is_active: bool = True
+    special_outpatient: bool = False
+    notes: str = ""
+
+
+@dataclass
+class Patient:
+    patient_id: str
+    name: str
+    gender: Gender
+    birth_date: date
+    insurance_type: InsuranceType
+    insurance_tier: str
+    institution_level: str = "secondary"
+    disease_records: List[DiseaseRecord] = field(default_factory=list)
+    address: str = ""
+
+    @property
+    def age(self) -> int:
+        today = date.today()
+        return today.year - self.birth_date.year - (
+            (today.month, today.day) < (self.birth_date.month, self.birth_date.day)
+        )
+
+    def get_active_diseases(self, as_of: date) -> List[DiseaseRecord]:
+        return [
+            d for d in self.disease_records
+            if d.is_active
+            and d.record_date <= as_of
+            and (d.end_date is None or d.end_date >= as_of)
+        ]
+
+    def has_special_outpatient(self, as_of: date) -> bool:
+        return any(d.special_outpatient for d in self.get_active_diseases(as_of))
+
+
+@dataclass
+class DrugInfo:
+    drug_code: str
+    drug_name: str
+    is_insured: bool = True
+    is_separate_pay: bool = False
+    is_special_drug: bool = False
+    is_chronic_drug: bool = False
+    price_per_unit: float = 0.0
+    unit: str = "片"
+    category: str = "普通药品"
+
+
+@dataclass
+class Institution:
+    institution_id: str
+    institution_name: str
+    level: str
+    address: str = ""
+
+
+@dataclass
+class PharmacyRecord:
+    record_id: str
+    patient_id: str
+    institution_id: str
+    transaction_date: date
+    drug_code: str
+    drug_name: str
+    quantity: int
+    unit_price: float
+    total_amount: float
+    self_amount: float = 0.0
+    fund_amount: float = 0.0
+    disease_code: Optional[str] = None
+    status: RecordStatus = RecordStatus.NORMAL
+    related_record_id: Optional[str] = None
+    notes: str = ""
+    is_refund: bool = False
+
+
+@dataclass
+class AnnualAccumulation:
+    patient_id: str
+    year: int
+    total_amount: float = 0.0
+    fund_paid: float = 0.0
+    self_paid: float = 0.0
+    deductible_reached: float = 0.0
+    special_fund_paid: float = 0.0
+    separate_pay_fund: float = 0.0
+    general_outpatient_fund: float = 0.0
+    institution_totals: Dict[str, float] = field(default_factory=dict)
+    institution_fund: Dict[str, float] = field(default_factory=dict)
+
+    def reset(self):
+        self.total_amount = 0.0
+        self.fund_paid = 0.0
+        self.self_paid = 0.0
+        self.deductible_reached = 0.0
+        self.special_fund_paid = 0.0
+        self.separate_pay_fund = 0.0
+        self.general_outpatient_fund = 0.0
+        self.institution_totals = {}
+        self.institution_fund = {}
+
+
+@dataclass
+class SingleCalculationResult:
+    patient_id: str
+    record_id: str
+    policy_name: str
+    total_amount: float
+    self_amount: float
+    fund_amount: float
+    deductible_applied: float
+    rate_applied: float
+    limit_hit: bool = False
+    calculation_path: str = ""
+    error_msg: str = ""
+
+
+@dataclass
+class PatientSummary:
+    patient_id: str
+    patient_name: str
+    insurance_type: str
+    old_total_self: float = 0.0
+    old_total_fund: float = 0.0
+    new_total_self: float = 0.0
+    new_total_fund: float = 0.0
+    self_diff: float = 0.0
+    fund_diff: float = 0.0
+    self_reduction_rate: float = 0.0
+    record_count: int = 0
+    is_beneficiary: bool = False
+    abnormal_fluctuation: bool = False
+    fluctuation_reason: str = ""
+    key_explanation_needed: bool = False
+    explanation_reason: str = ""
+
+
+@dataclass
+class DrugSummary:
+    drug_code: str
+    drug_name: str
+    patient_count: int = 0
+    old_total_fund: float = 0.0
+    new_total_fund: float = 0.0
+    fund_diff: float = 0.0
+    old_total_self: float = 0.0
+    new_total_self: float = 0.0
+    total_quantity: int = 0
+
+
+@dataclass
+class DiseaseSummary:
+    disease_code: str
+    disease_name: str
+    patient_count: int = 0
+    old_total_fund: float = 0.0
+    new_total_fund: float = 0.0
+    fund_diff: float = 0.0
+
+
+@dataclass
+class InstitutionSummary:
+    institution_id: str
+    institution_name: str
+    level: str
+    patient_count: int = 0
+    old_total_fund: float = 0.0
+    new_total_fund: float = 0.0
+    fund_diff: float = 0.0
+    record_count: int = 0
+
+
+@dataclass
+class InsuranceSummary:
+    insurance_type: str
+    patient_count: int = 0
+    old_total_fund: float = 0.0
+    new_total_fund: float = 0.0
+    fund_diff: float = 0.0
+    old_avg_self_pct: float = 0.0
+    new_avg_self_pct: float = 0.0
+
+
+@dataclass
+class FinalReport:
+    total_patients: int = 0
+    beneficiary_count: int = 0
+    beneficiary_rate: float = 0.0
+    total_fund_increase: float = 0.0
+    avg_self_reduction: float = 0.0
+    abnormal_cases: List[PatientSummary] = field(default_factory=list)
+    key_population: List[PatientSummary] = field(default_factory=list)
+    drug_breakdown: List[DrugSummary] = field(default_factory=list)
+    disease_breakdown: List[DiseaseSummary] = field(default_factory=list)
+    institution_breakdown: List[InstitutionSummary] = field(default_factory=list)
+    insurance_breakdown: List[InsuranceSummary] = field(default_factory=list)
+    top_beneficiaries: List[PatientSummary] = field(default_factory=list)
+    top_fund_increase_drugs: List[DrugSummary] = field(default_factory=list)
+    patient_breakdown: List[PatientSummary] = field(default_factory=list)
+    calculation_timestamp: str = ""
