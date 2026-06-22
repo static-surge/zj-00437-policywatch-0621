@@ -159,6 +159,41 @@ class AnnualAccumulation:
 
 
 @dataclass
+class FundChangeBreakdown:
+    rate_change_effect: float = 0.0
+    deductible_change_effect: float = 0.0
+    limit_change_effect: float = 0.0
+    separate_pay_change_effect: float = 0.0
+    refund_effect: float = 0.0
+    non_insured_effect: float = 0.0
+    other_effect: float = 0.0
+
+    @property
+    def total(self) -> float:
+        return (
+            self.rate_change_effect
+            + self.deductible_change_effect
+            + self.limit_change_effect
+            + self.separate_pay_change_effect
+            + self.refund_effect
+            + self.non_insured_effect
+            + self.other_effect
+        )
+
+    def primary_factor(self) -> Tuple[str, float]:
+        factors = [
+            ("政策比例调整", self.rate_change_effect),
+            ("起付线调整", self.deductible_change_effect),
+            ("年度限额调整", self.limit_change_effect),
+            ("单独支付政策", self.separate_pay_change_effect),
+            ("退费冲正", self.refund_effect),
+            ("非医保剔除", self.non_insured_effect),
+            ("其他因素", self.other_effect),
+        ]
+        return max(factors, key=lambda x: abs(x[1]))
+
+
+@dataclass
 class SingleCalculationResult:
     patient_id: str
     record_id: str
@@ -176,6 +211,10 @@ class SingleCalculationResult:
     is_separate_pay: bool = False
     is_special_outpatient: bool = False
     is_general_outpatient: bool = False
+    is_non_insured: bool = False
+    is_refund: bool = False
+    non_insured_amount: float = 0.0
+    fund_breakdown: FundChangeBreakdown = field(default_factory=FundChangeBreakdown)
 
 
 @dataclass
@@ -196,6 +235,12 @@ class PatientSummary:
     fluctuation_reason: str = ""
     key_explanation_needed: bool = False
     explanation_reason: str = ""
+    fund_breakdown: FundChangeBreakdown = field(default_factory=FundChangeBreakdown)
+    refund_amount: float = 0.0
+    non_insured_amount: float = 0.0
+    separate_pay_amount: float = 0.0
+    limit_hit_count: int = 0
+    detail_records: List[SingleCalculationResult] = field(default_factory=list)
 
 
 @dataclass
@@ -209,6 +254,11 @@ class DrugSummary:
     old_total_self: float = 0.0
     new_total_self: float = 0.0
     total_quantity: int = 0
+    fund_breakdown: FundChangeBreakdown = field(default_factory=FundChangeBreakdown)
+    is_separate_pay: bool = False
+    is_non_insured: bool = False
+    primary_driver: str = ""
+    primary_driver_amount: float = 0.0
 
 
 @dataclass
@@ -261,6 +311,7 @@ class FinalReport:
     top_fund_increase_drugs: List[DrugSummary] = field(default_factory=list)
     patient_breakdown: List[PatientSummary] = field(default_factory=list)
     calculation_timestamp: str = ""
+    total_fund_breakdown: FundChangeBreakdown = field(default_factory=FundChangeBreakdown)
 
 
 @dataclass
@@ -291,6 +342,9 @@ class MultiPolicyPatientSummary:
     fluctuation_reason: str = ""
     key_explanation_needed: bool = False
     explanation_reason: str = ""
+    policy_fund_breakdown: Dict[str, FundChangeBreakdown] = field(default_factory=dict)
+    refund_amount: float = 0.0
+    non_insured_amount: float = 0.0
 
 
 @dataclass
@@ -305,6 +359,9 @@ class MultiPolicyDrugSummary:
     max_fund_diff: float = 0.0
     min_fund_diff: float = 0.0
     fund_volatility: float = 0.0
+    policy_fund_breakdown: Dict[str, FundChangeBreakdown] = field(default_factory=dict)
+    is_separate_pay: bool = False
+    is_non_insured: bool = False
 
 
 @dataclass
@@ -356,3 +413,4 @@ class MultiPolicyFinalReport:
     institution_diversion_detail: List[MultiPolicyInstitutionSummary] = field(default_factory=list)
     self_pay_change_matrix: Dict[str, Dict[str, float]] = field(default_factory=dict)
     calculation_timestamp: str = ""
+    policy_fund_breakdown: Dict[str, FundChangeBreakdown] = field(default_factory=dict)

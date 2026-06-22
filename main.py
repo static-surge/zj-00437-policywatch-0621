@@ -16,7 +16,7 @@ from models import (
 )
 from engine import DualPolicySimulator, ReimbursementEngine, MultiPolicySimulator
 from analysis import AnalysisAggregator, MultiPolicyAnalysisAggregator
-from report import ReportFormatter, money, pct, sign_money, MultiPolicyReportFormatter
+from report import ReportFormatter, money, pct, sign_money, MultiPolicyReportFormatter, _format_fund_breakdown
 from sample_data import get_all_sample_data, get_all_sample_data_multi_policy
 
 
@@ -57,11 +57,11 @@ def dump_calculation_details(
 
         header = (
             f"  {'日期':<12s} {'机构':<6s} {'药品':<14s} {'数量':>4s} {'总额':>10s} "
-            f"{'旧自付':>10s} {'旧基金':>10s} {'新自付':>10s} {'新基金':>10s} {'计算路径'} "
+            f"{'旧自付':>10s} {'旧基金':>10s} {'新自付':>10s} {'新基金':>10s} {'基金差':>10s} {'主要因素':<14s} {'计算路径'} "
         )
         lines.append("")
         lines.append(header)
-        lines.append("  " + "-" * 120)
+        lines.append("  " + "-" * 150)
 
         old_p_results = old_results.get(pid, {})
         new_p_results = new_results.get(pid, {})
@@ -72,6 +72,15 @@ def dump_calculation_details(
 
             prefix = "(退)" if rec.is_refund else "    "
             dname = rec.drug_name
+            tags = []
+            if rec.is_refund:
+                tags.append("退费")
+            if new_r and new_r.is_non_insured:
+                tags.append("非医保")
+            if new_r and new_r.is_separate_pay:
+                tags.append("单独")
+            if tags:
+                dname = dname + "[" + ",".join(tags) + "]"
             if len(dname) > 13:
                 dname = dname[:12] + "…"
 
@@ -80,9 +89,23 @@ def dump_calculation_details(
             new_self_s = money(new_r.self_amount) if new_r else "N/A"
             new_fund_s = money(new_r.fund_amount) if new_r else "N/A"
 
+            fund_diff_s = ""
+            primary_factor_s = ""
+            if old_r and new_r:
+                fund_diff = new_r.fund_amount - old_r.fund_amount
+                fund_diff_s = sign_money(fund_diff)
+                bd = ReimbursementEngine.calculate_factor_effects(old_r, new_r, rec)
+                if abs(bd.total) > 0.01:
+                    pf, pa = bd.primary_factor()
+                    primary_factor_s = pf
+                if new_r.is_non_insured:
+                    primary_factor_s = "非医保剔除"
+                elif rec.is_refund:
+                    primary_factor_s = "退费冲正"
+
             path = new_r.calculation_path if new_r else ""
-            if len(path) > 38:
-                path = path[:37] + "…"
+            if len(path) > 30:
+                path = path[:29] + "…"
 
             line = (
                 f"  {prefix}{rec.transaction_date.strftime('%Y-%m-%d'):<12s} "
@@ -94,6 +117,8 @@ def dump_calculation_details(
                 f"{old_fund_s:>10s} "
                 f"{new_self_s:>10s} "
                 f"{new_fund_s:>10s} "
+                f"{fund_diff_s:>10s} "
+                f"{primary_factor_s:<14s} "
                 f"{path}"
             )
             lines.append(line)
@@ -145,7 +170,7 @@ def dump_multi_policy_calculation_details(
             lines.append("  备案病种: 无")
 
         header_parts = [
-            f"  {'日期':<12s} {'机构':<6s} {'药品':<14s} {'数量':>4s} {'总额':>10s}"
+            f"  {'日期':<12s} {'机构':<6s} {'药品':<16s} {'数量':>4s} {'总额':>10s}"
         ]
         for p_pid in policy_ids:
             pname = policy_id_to_name[p_pid]
@@ -154,10 +179,11 @@ def dump_multi_policy_calculation_details(
                 short = short[:9] + "…"
             header_parts.append(f"{'自付@' + short:>14s}")
             header_parts.append(f"{'基金@' + short:>14s}")
+        header_parts.append(f"{'主要因素':<14s}")
         header_parts.append(f"{'计算路径(基线)'}")
         lines.append("")
         lines.append(" ".join(header_parts))
-        lines.append("  " + "-" * 140)
+        lines.append("  " + "-" * 170)
 
         patient_results_by_policy = {}
         for p_pid in policy_ids:
@@ -166,20 +192,32 @@ def dump_multi_policy_calculation_details(
         for rec in precs:
             prefix = "(退)" if rec.is_refund else "    "
             dname = rec.drug_name
-            if len(dname) > 13:
-                dname = dname[:12] + "…"
+            tags = []
+            if rec.is_refund:
+                tags.append("退费")
+            baseline_r = patient_results_by_policy.get(baseline_pid, {}).get(rec.record_id)
+            if baseline_r and baseline_r.is_non_insured:
+                tags.append("非医保")
+            if baseline_r and baseline_r.is_separate_pay:
+                tags.append("单独")
+            if tags:
+                dname = dname + "[" + ",".join(tags) + "]"
+            if len(dname) > 15:
+                dname = dname[:14] + "…"
 
             row_parts = [
                 f"  {prefix}{rec.transaction_date.strftime('%Y-%m-%d'):<12s} "
                 f"{rec.institution_id:<6s} "
-                f"{dname:<14s} "
+                f"{dname:<16s} "
                 f"{rec.quantity:>4d} "
                 f"{money(rec.total_amount):>10s}"
             ]
 
             baseline_r = None
+            results_by_policy = {}
             for p_pid in policy_ids:
                 r = patient_results_by_policy.get(p_pid, {}).get(rec.record_id)
+                results_by_policy[p_pid] = r
                 if p_pid == baseline_pid:
                     baseline_r = r
                 self_s = money(r.self_amount) if r else "N/A"
@@ -187,9 +225,29 @@ def dump_multi_policy_calculation_details(
                 row_parts.append(f"{self_s:>14s}")
                 row_parts.append(f"{fund_s:>14s}")
 
+            primary_factor_s = ""
+            if rec.is_refund:
+                primary_factor_s = "退费冲正"
+            elif baseline_r and baseline_r.is_non_insured:
+                primary_factor_s = "非医保剔除"
+            else:
+                max_diff = 0
+                max_factor = ""
+                for p_pid in policy_ids[1:]:
+                    r = results_by_policy.get(p_pid)
+                    if baseline_r and r:
+                        bd = ReimbursementEngine.calculate_factor_effects(baseline_r, r, rec)
+                        if abs(bd.total) > abs(max_diff):
+                            max_diff = bd.total
+                            pf, _ = bd.primary_factor()
+                            max_factor = pf
+                if max_factor:
+                    primary_factor_s = max_factor
+            row_parts.append(f"{primary_factor_s:<14s}")
+
             path = baseline_r.calculation_path if baseline_r else ""
-            if len(path) > 40:
-                path = path[:39] + "…"
+            if len(path) > 30:
+                path = path[:29] + "…"
             row_parts.append(path)
             lines.append(" ".join(row_parts))
 

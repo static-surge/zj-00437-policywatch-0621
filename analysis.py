@@ -6,6 +6,12 @@ import math
 def money(n: float) -> str:
     return f"¥{n:,.2f}"
 
+
+def sign_money(n: float) -> str:
+    sign = "+" if n >= 0 else ""
+    return f"{sign}¥{n:,.2f}"
+
+from engine import ReimbursementEngine
 from models import (
     Patient,
     PharmacyRecord,
@@ -24,6 +30,7 @@ from models import (
     MultiPolicyInstitutionSummary,
     PolicyVersionMetrics,
     MultiPolicyFinalReport,
+    FundChangeBreakdown,
 )
 
 
@@ -73,15 +80,48 @@ class AnalysisAggregator:
             new_total_self = 0.0
             new_total_fund = 0.0
 
+            fund_breakdown = FundChangeBreakdown()
+            refund_amount = 0.0
+            non_insured_amount = 0.0
+            separate_pay_amount = 0.0
+            limit_hit_count = 0
+            detail_records = []
+
             for rec in patient_records:
                 old_r = old_patient_results.get(rec.record_id)
                 new_r = new_patient_results.get(rec.record_id)
+
                 if old_r:
                     old_total_self += old_r.self_amount
                     old_total_fund += old_r.fund_amount
                 if new_r:
                     new_total_self += new_r.self_amount
                     new_total_fund += new_r.fund_amount
+
+                if old_r and new_r:
+                    bd = ReimbursementEngine.calculate_factor_effects(
+                        old_r, new_r, rec
+                    )
+                    fund_breakdown.rate_change_effect += bd.rate_change_effect
+                    fund_breakdown.deductible_change_effect += bd.deductible_change_effect
+                    fund_breakdown.limit_change_effect += bd.limit_change_effect
+                    fund_breakdown.separate_pay_change_effect += bd.separate_pay_change_effect
+                    fund_breakdown.refund_effect += bd.refund_effect
+                    fund_breakdown.non_insured_effect += bd.non_insured_effect
+                    fund_breakdown.other_effect += bd.other_effect
+
+                    new_r.fund_breakdown = bd
+
+                    if new_r.is_refund:
+                        refund_amount += abs(new_r.fund_amount)
+                    if new_r.is_non_insured:
+                        non_insured_amount += new_r.non_insured_amount
+                    if new_r.is_separate_pay:
+                        separate_pay_amount += new_r.separate_pay_applied
+                    if new_r.limit_hit:
+                        limit_hit_count += 1
+
+                    detail_records.append(new_r)
 
             self_diff = old_total_self - new_total_self
             fund_diff = new_total_fund - old_total_fund
@@ -93,31 +133,53 @@ class AnalysisAggregator:
             is_beneficiary = self_diff > 0.0
 
             abnormal_fluctuation = False
-            fluctuation_reason = ""
+            fluctuation_reason_parts = []
 
             if old_total_fund > 0:
                 fund_change_pct = fund_diff / old_total_fund
                 if abs(fund_change_pct) > 0.5 and old_total_fund > 300:
                     abnormal_fluctuation = True
-                    if fund_change_pct > 0:
-                        fluctuation_reason = f"基金支出增幅{fund_change_pct:.0%}，超过50%"
-                    else:
-                        fluctuation_reason = f"基金支出降幅{abs(fund_change_pct):.0%}，超过50%"
+                    direction = "增幅" if fund_change_pct > 0 else "降幅"
+                    base_msg = f"基金{direction}{abs(fund_change_pct):.0%}（超50%阈值）"
+                    factor_parts = []
+                    if abs(fund_breakdown.rate_change_effect) > 100:
+                        factor_parts.append(f"政策比例调整{sign_money(fund_breakdown.rate_change_effect)}")
+                    if abs(fund_breakdown.deductible_change_effect) > 100:
+                        factor_parts.append(f"起付线调整{sign_money(fund_breakdown.deductible_change_effect)}")
+                    if abs(fund_breakdown.limit_change_effect) > 100:
+                        factor_parts.append(f"年度限额调整{sign_money(fund_breakdown.limit_change_effect)}")
+                    if abs(fund_breakdown.separate_pay_change_effect) > 100:
+                        factor_parts.append(f"单独支付政策{sign_money(fund_breakdown.separate_pay_change_effect)}")
+                    if abs(fund_breakdown.refund_effect) > 100:
+                        factor_parts.append(f"退费冲正{sign_money(fund_breakdown.refund_effect)}")
+                    if abs(fund_breakdown.non_insured_effect) > 100:
+                        factor_parts.append(f"非医保剔除{sign_money(fund_breakdown.non_insured_effect)}")
+                    if factor_parts:
+                        base_msg += "，主要来自：" + "、".join(factor_parts)
+                    fluctuation_reason_parts.append(base_msg)
 
             if old_total_self > 0 and self_reduction_rate > 0.4:
                 abnormal_fluctuation = True
-                if fluctuation_reason:
-                    fluctuation_reason += "；"
-                fluctuation_reason += f"自付下降{self_reduction_rate:.0%}，超过40%"
+                fluctuation_reason_parts.append(f"自付下降{self_reduction_rate:.0%}（超40%阈值）")
 
             if old_total_self > 20000:
                 abnormal_fluctuation = True
-                if fluctuation_reason:
-                    fluctuation_reason += "；"
-                fluctuation_reason += f"年度自付总额较高（{money(old_total_self)}）"
+                fluctuation_reason_parts.append(f"年度自付总额较高（{money(old_total_self)}）")
+
+            if refund_amount > 500:
+                abnormal_fluctuation = True
+                fluctuation_reason_parts.append(f"存在大额退费（{money(refund_amount)}）")
+
+            if non_insured_amount > 1000:
+                fluctuation_reason_parts.append(f"含非医保药品自费（{money(non_insured_amount)}）")
+
+            if limit_hit_count > 0:
+                fluctuation_reason_parts.append(f"年度限额触达{limit_hit_count}次")
+
+            fluctuation_reason = "；".join(fluctuation_reason_parts)
 
             key_explanation_needed = False
-            explanation_reason = ""
+            explanation_reason_parts = []
 
             active_diseases = patient.get_active_diseases(
                 max(r.transaction_date for r in patient_records)
@@ -132,31 +194,40 @@ class AnalysisAggregator:
 
             if has_special and not is_beneficiary:
                 key_explanation_needed = True
-                explanation_reason = "已备案门诊特殊病种但未受益"
+                reason = "已备案门诊特殊病种但未受益"
+                if abs(fund_breakdown.limit_change_effect) > 100 and fund_breakdown.limit_change_effect < 0:
+                    reason += f"（可能受年度限额影响，限额调整影响{sign_money(fund_breakdown.limit_change_effect)}）"
+                explanation_reason_parts.append(reason)
 
             if patient.insurance_type.value == "居民" and fund_diff < 0:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "居民医保基金支出反而下降"
+                reason = "居民医保基金支出反而下降"
+                if abs(fund_breakdown.non_insured_effect) > 100:
+                    reason += f"（含非医保药品{money(non_insured_amount)}）"
+                if abs(fund_breakdown.refund_effect) > 100:
+                    reason += f"（含退费冲正{money(refund_amount)}）"
+                explanation_reason_parts.append(reason)
 
             if not has_special and old_total_self > 5000:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "年度自付超5千但未备案特殊病种"
+                explanation_reason_parts.append("年度自付超5千但未备案特殊病种（建议办理备案以提高报销）")
 
             if has_disease_but_unfiled_special:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "患有慢性病/重病但未备案门诊特殊病种（建议办理备案以提高报销）"
+                explanation_reason_parts.append("患有慢性病/重病但未备案门诊特殊病种（建议办理备案以提高报销）")
 
             if patient.insurance_type.value == "居民" and is_beneficiary and self_reduction_rate < 0.1:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "居民医保受益幅度较小，需解释政策差异"
+                reason = "居民医保受益幅度较小，需解释政策差异"
+                if separate_pay_amount > 0:
+                    reason += f"（含单独支付药品{money(separate_pay_amount)}）"
+                explanation_reason_parts.append(reason)
+
+            if non_insured_amount > 2000:
+                key_explanation_needed = True
+                explanation_reason_parts.append(f"非医保药品自费较高（{money(non_insured_amount)}），建议优先选择医保目录内药品")
+
+            explanation_reason = "；".join(explanation_reason_parts)
 
             summary = PatientSummary(
                 patient_id=pid,
@@ -175,6 +246,12 @@ class AnalysisAggregator:
                 fluctuation_reason=fluctuation_reason,
                 key_explanation_needed=key_explanation_needed,
                 explanation_reason=explanation_reason,
+                fund_breakdown=fund_breakdown,
+                refund_amount=round(refund_amount, 2),
+                non_insured_amount=round(non_insured_amount, 2),
+                separate_pay_amount=round(separate_pay_amount, 2),
+                limit_hit_count=limit_hit_count,
+                detail_records=detail_records,
             )
             summaries.append(summary)
 
@@ -198,6 +275,8 @@ class AnalysisAggregator:
                 drug = DrugSummary(
                     drug_code=rec.drug_code,
                     drug_name=dname,
+                    is_separate_pay=drug_info.is_separate_pay if drug_info else False,
+                    is_non_insured=not (drug_info.is_insured if drug_info else True),
                 )
                 drug_map[rec.drug_code] = drug
 
@@ -217,6 +296,18 @@ class AnalysisAggregator:
                 drug.new_total_fund += new_r.fund_amount
                 drug.new_total_self += new_r.self_amount
 
+            if old_r and new_r:
+                bd = ReimbursementEngine.calculate_factor_effects(
+                    old_r, new_r, rec
+                )
+                drug.fund_breakdown.rate_change_effect += bd.rate_change_effect
+                drug.fund_breakdown.deductible_change_effect += bd.deductible_change_effect
+                drug.fund_breakdown.limit_change_effect += bd.limit_change_effect
+                drug.fund_breakdown.separate_pay_change_effect += bd.separate_pay_change_effect
+                drug.fund_breakdown.refund_effect += bd.refund_effect
+                drug.fund_breakdown.non_insured_effect += bd.non_insured_effect
+                drug.fund_breakdown.other_effect += bd.other_effect
+
         for dcode, drug in drug_map.items():
             drug.patient_count = len(drug_patients.get(dcode, set()))
             drug.total_quantity = drug_qty.get(dcode, 0)
@@ -225,6 +316,18 @@ class AnalysisAggregator:
             drug.fund_diff = round(drug.new_total_fund - drug.old_total_fund, 2)
             drug.old_total_self = round(drug.old_total_self, 2)
             drug.new_total_self = round(drug.new_total_self, 2)
+
+            drug.fund_breakdown.rate_change_effect = round(drug.fund_breakdown.rate_change_effect, 2)
+            drug.fund_breakdown.deductible_change_effect = round(drug.fund_breakdown.deductible_change_effect, 2)
+            drug.fund_breakdown.limit_change_effect = round(drug.fund_breakdown.limit_change_effect, 2)
+            drug.fund_breakdown.separate_pay_change_effect = round(drug.fund_breakdown.separate_pay_change_effect, 2)
+            drug.fund_breakdown.refund_effect = round(drug.fund_breakdown.refund_effect, 2)
+            drug.fund_breakdown.non_insured_effect = round(drug.fund_breakdown.non_insured_effect, 2)
+            drug.fund_breakdown.other_effect = round(drug.fund_breakdown.other_effect, 2)
+
+            primary_factor, primary_amount = drug.fund_breakdown.primary_factor()
+            drug.primary_driver = primary_factor
+            drug.primary_driver_amount = round(primary_amount, 2)
 
         return sorted(drug_map.values(), key=lambda d: d.fund_diff, reverse=True)
 
@@ -378,6 +481,24 @@ class AnalysisAggregator:
         total_self_diff = sum(p.self_diff for p in patient_summaries)
         avg_self_reduction = round(total_self_diff / total_old_self, 4) if total_old_self > 0 else 0.0
 
+        total_fund_breakdown = FundChangeBreakdown()
+        for p in patient_summaries:
+            total_fund_breakdown.rate_change_effect += p.fund_breakdown.rate_change_effect
+            total_fund_breakdown.deductible_change_effect += p.fund_breakdown.deductible_change_effect
+            total_fund_breakdown.limit_change_effect += p.fund_breakdown.limit_change_effect
+            total_fund_breakdown.separate_pay_change_effect += p.fund_breakdown.separate_pay_change_effect
+            total_fund_breakdown.refund_effect += p.fund_breakdown.refund_effect
+            total_fund_breakdown.non_insured_effect += p.fund_breakdown.non_insured_effect
+            total_fund_breakdown.other_effect += p.fund_breakdown.other_effect
+
+        total_fund_breakdown.rate_change_effect = round(total_fund_breakdown.rate_change_effect, 2)
+        total_fund_breakdown.deductible_change_effect = round(total_fund_breakdown.deductible_change_effect, 2)
+        total_fund_breakdown.limit_change_effect = round(total_fund_breakdown.limit_change_effect, 2)
+        total_fund_breakdown.separate_pay_change_effect = round(total_fund_breakdown.separate_pay_change_effect, 2)
+        total_fund_breakdown.refund_effect = round(total_fund_breakdown.refund_effect, 2)
+        total_fund_breakdown.non_insured_effect = round(total_fund_breakdown.non_insured_effect, 2)
+        total_fund_breakdown.other_effect = round(total_fund_breakdown.other_effect, 2)
+
         abnormal_cases = [p for p in patient_summaries if p.abnormal_fluctuation]
         key_population = [p for p in patient_summaries if p.key_explanation_needed]
 
@@ -405,6 +526,7 @@ class AnalysisAggregator:
             top_fund_increase_drugs=top_fund_increase_drugs,
             patient_breakdown=sorted(patient_summaries, key=lambda p: p.patient_id),
             calculation_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            total_fund_breakdown=total_fund_breakdown,
         )
 
         return report
@@ -461,24 +583,47 @@ class MultiPolicyAnalysisAggregator:
             baseline_p_results = baseline_results.get(pid, {})
             baseline_total_self = 0.0
             baseline_total_fund = 0.0
+            refund_amount = 0.0
+            non_insured_amount = 0.0
             for rec in patient_records:
                 br = baseline_p_results.get(rec.record_id)
                 if br:
                     baseline_total_self += br.self_amount
                     baseline_total_fund += br.fund_amount
+                    if br.is_refund:
+                        refund_amount += abs(br.fund_amount)
+                    if br.is_non_insured:
+                        non_insured_amount += br.non_insured_amount
 
             policy_metrics: Dict[str, PatientPolicyMetric] = {}
+            policy_fund_breakdown: Dict[str, FundChangeBreakdown] = {}
+
             for policy_id in self.policy_id_to_name.keys():
                 pname = self.policy_id_to_name[policy_id]
                 policy_results = all_results.get(policy_id, {})
                 p_p_results = policy_results.get(pid, {})
                 total_self = 0.0
                 total_fund = 0.0
+
+                bd = FundChangeBreakdown()
                 for rec in patient_records:
                     r = p_p_results.get(rec.record_id)
+                    br = baseline_p_results.get(rec.record_id)
                     if r:
                         total_self += r.self_amount
                         total_fund += r.fund_amount
+                    if r and br and policy_id != self.baseline_policy_id:
+                        rec_bd = ReimbursementEngine.calculate_factor_effects(
+                            br, r, rec
+                        )
+                        bd.rate_change_effect += rec_bd.rate_change_effect
+                        bd.deductible_change_effect += rec_bd.deductible_change_effect
+                        bd.limit_change_effect += rec_bd.limit_change_effect
+                        bd.separate_pay_change_effect += rec_bd.separate_pay_change_effect
+                        bd.refund_effect += rec_bd.refund_effect
+                        bd.non_insured_effect += rec_bd.non_insured_effect
+                        bd.other_effect += rec_bd.other_effect
+
                 self_diff = baseline_total_self - total_self
                 fund_diff = total_fund - baseline_total_fund
                 self_reduction_rate = 0.0
@@ -494,18 +639,28 @@ class MultiPolicyAnalysisAggregator:
                     self_reduction_rate=round(self_reduction_rate, 4),
                     is_beneficiary=is_beneficiary,
                 )
+                if policy_id != self.baseline_policy_id:
+                    policy_fund_breakdown[policy_id] = FundChangeBreakdown(
+                        rate_change_effect=round(bd.rate_change_effect, 2),
+                        deductible_change_effect=round(bd.deductible_change_effect, 2),
+                        limit_change_effect=round(bd.limit_change_effect, 2),
+                        separate_pay_change_effect=round(bd.separate_pay_change_effect, 2),
+                        refund_effect=round(bd.refund_effect, 2),
+                        non_insured_effect=round(bd.non_insured_effect, 2),
+                        other_effect=round(bd.other_effect, 2),
+                    )
 
             comp_metrics = [
-                m for pid_m, m in policy_metrics.items()
+                (pid_m, m) for pid_m, m in policy_metrics.items()
                 if pid_m != self.baseline_policy_id
             ]
             if comp_metrics:
-                best = max(comp_metrics, key=lambda m: m.self_vs_baseline_diff)
-                worst = min(comp_metrics, key=lambda m: m.self_vs_baseline_diff)
-                best_policy = best.policy_name
-                worst_policy = worst.policy_name
-                self_diffs = [m.self_vs_baseline_diff for m in comp_metrics]
-                fund_diffs = [m.fund_vs_baseline_diff for m in comp_metrics]
+                best = max(comp_metrics, key=lambda item: item[1].self_vs_baseline_diff)
+                worst = min(comp_metrics, key=lambda item: item[1].self_vs_baseline_diff)
+                best_policy = best[1].policy_name
+                worst_policy = worst[1].policy_name
+                self_diffs = [m.self_vs_baseline_diff for _, m in comp_metrics]
+                fund_diffs = [m.fund_vs_baseline_diff for _, m in comp_metrics]
                 self_diff_range = round(max(self_diffs) - min(self_diffs), 2)
                 fund_diff_range = round(max(fund_diffs) - min(fund_diffs), 2)
             else:
@@ -515,37 +670,69 @@ class MultiPolicyAnalysisAggregator:
                 fund_diff_range = 0.0
 
             abnormal_fluctuation = False
-            fluctuation_reason = ""
+            fluctuation_reason_parts = []
             if baseline_total_fund > 300:
-                for m in comp_metrics:
+                for pid_m, m in comp_metrics:
                     if baseline_total_fund > 0:
                         pct_change = m.fund_vs_baseline_diff / baseline_total_fund
                         if abs(pct_change) > 0.5:
                             abnormal_fluctuation = True
                             direction = "增幅" if pct_change > 0 else "降幅"
                             msg = f"{m.policy_name}基金{direction}{abs(pct_change):.0%}"
-                            if fluctuation_reason:
-                                fluctuation_reason += "；"
-                            fluctuation_reason += msg
+                            bd = policy_fund_breakdown.get(pid_m)
+                            if bd:
+                                factor_parts = []
+                                if abs(bd.rate_change_effect) > 100:
+                                    factor_parts.append(f"比例{sign_money(bd.rate_change_effect)}")
+                                if abs(bd.deductible_change_effect) > 100:
+                                    factor_parts.append(f"起付线{sign_money(bd.deductible_change_effect)}")
+                                if abs(bd.limit_change_effect) > 100:
+                                    factor_parts.append(f"限额{sign_money(bd.limit_change_effect)}")
+                                if abs(bd.separate_pay_change_effect) > 100:
+                                    factor_parts.append(f"单独支付{sign_money(bd.separate_pay_change_effect)}")
+                                if abs(bd.refund_effect) > 100:
+                                    factor_parts.append(f"退费{sign_money(bd.refund_effect)}")
+                                if abs(bd.non_insured_effect) > 100:
+                                    factor_parts.append(f"非医保{sign_money(bd.non_insured_effect)}")
+                                if factor_parts:
+                                    msg += "（" + "、".join(factor_parts) + "）"
+                            if fluctuation_reason_parts:
+                                fluctuation_reason_parts.append("；")
+                            fluctuation_reason_parts.append(msg)
 
             if baseline_total_self > 0:
-                for m in comp_metrics:
+                for pid_m, m in comp_metrics:
                     if m.self_reduction_rate > 0.4:
                         abnormal_fluctuation = True
                         msg = f"{m.policy_name}自付下降{m.self_reduction_rate:.0%}"
-                        if fluctuation_reason:
-                            fluctuation_reason += "；"
-                        fluctuation_reason += msg
+                        if fluctuation_reason_parts:
+                            fluctuation_reason_parts.append("；")
+                        fluctuation_reason_parts.append(msg)
 
             if self_diff_range > 2000:
                 abnormal_fluctuation = True
                 msg = f"各方案自付差异跨度大({money(self_diff_range)})"
-                if fluctuation_reason:
-                    fluctuation_reason += "；"
-                fluctuation_reason += msg
+                if fluctuation_reason_parts:
+                    fluctuation_reason_parts.append("；")
+                fluctuation_reason_parts.append(msg)
+
+            if refund_amount > 500:
+                abnormal_fluctuation = True
+                msg = f"存在大额退费（{money(refund_amount)}）"
+                if fluctuation_reason_parts:
+                    fluctuation_reason_parts.append("；")
+                fluctuation_reason_parts.append(msg)
+
+            if non_insured_amount > 1000:
+                msg = f"含非医保药品自费（{money(non_insured_amount)}）"
+                if fluctuation_reason_parts:
+                    fluctuation_reason_parts.append("；")
+                fluctuation_reason_parts.append(msg)
+
+            fluctuation_reason = "".join(fluctuation_reason_parts)
 
             key_explanation_needed = False
-            explanation_reason = ""
+            explanation_reason_parts = []
             active_diseases = patient.get_active_diseases(
                 max(r.transaction_date for r in patient_records)
             )
@@ -557,44 +744,66 @@ class MultiPolicyAnalysisAggregator:
                         has_disease_but_unfiled = True
                         break
 
-            non_baseline_beneficiary = any(m.is_beneficiary for m in comp_metrics)
+            non_baseline_beneficiary = any(m.is_beneficiary for _, m in comp_metrics)
             if has_special and not non_baseline_beneficiary:
                 key_explanation_needed = True
-                explanation_reason = "已备案门诊特殊病种但在所有备选方案中均未明显受益"
+                reason = "已备案门诊特殊病种但在所有备选方案中均未明显受益"
+                for pid_m, bd in policy_fund_breakdown.items():
+                    if abs(bd.limit_change_effect) > 100 and bd.limit_change_effect < 0:
+                        reason += f"（{self.policy_id_to_name[pid_m]}限额调整影响{sign_money(bd.limit_change_effect)}）"
+                        break
+                explanation_reason_parts.append(reason)
 
             if patient.insurance_type.value == "居民":
-                for m in comp_metrics:
+                for pid_m, m in comp_metrics:
                     if m.fund_vs_baseline_diff < -100:
                         key_explanation_needed = True
-                        msg = f"{m.policy_name}下居民医保基金支出反而下降"
-                        if explanation_reason:
-                            explanation_reason += "；"
-                        explanation_reason += msg
+                        reason = f"{m.policy_name}下居民医保基金支出反而下降"
+                        bd = policy_fund_breakdown.get(pid_m)
+                        if bd:
+                            sub_parts = []
+                            if abs(bd.non_insured_effect) > 100:
+                                sub_parts.append(f"非医保{money(non_insured_amount)}")
+                            if abs(bd.refund_effect) > 100:
+                                sub_parts.append(f"退费{money(refund_amount)}")
+                            if sub_parts:
+                                reason += "（含" + "、".join(sub_parts) + "）"
+                        if explanation_reason_parts:
+                            explanation_reason_parts.append("；")
+                        explanation_reason_parts.append(reason)
                         break
 
             if not has_special and baseline_total_self > 5000:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "年度自付超5千但未备案特殊病种（建议办理备案）"
+                if explanation_reason_parts:
+                    explanation_reason_parts.append("；")
+                explanation_reason_parts.append("年度自付超5千但未备案特殊病种（建议办理备案）")
 
             if has_disease_but_unfiled:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "患有慢性病/重病但未备案门诊特殊病种"
+                if explanation_reason_parts:
+                    explanation_reason_parts.append("；")
+                explanation_reason_parts.append("患有慢性病/重病但未备案门诊特殊病种")
 
             if baseline_total_self > 10000:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += f"年度自付总额较高({money(baseline_total_self)})，需重点关注"
+                if explanation_reason_parts:
+                    explanation_reason_parts.append("；")
+                explanation_reason_parts.append(f"年度自付总额较高({money(baseline_total_self)})，需重点关注")
 
             if self_diff_range > 3000:
                 key_explanation_needed = True
-                if explanation_reason:
-                    explanation_reason += "；"
-                explanation_reason += "不同政策方案下自付差异悬殊，需解释方案差异"
+                if explanation_reason_parts:
+                    explanation_reason_parts.append("；")
+                explanation_reason_parts.append("不同政策方案下自付差异悬殊，需解释方案差异")
+
+            if non_insured_amount > 2000:
+                key_explanation_needed = True
+                if explanation_reason_parts:
+                    explanation_reason_parts.append("；")
+                explanation_reason_parts.append(f"非医保药品自费较高（{money(non_insured_amount)}），建议优先选择医保目录内药品")
+
+            explanation_reason = "".join(explanation_reason_parts)
 
             summary = MultiPolicyPatientSummary(
                 patient_id=pid,
@@ -612,6 +821,9 @@ class MultiPolicyAnalysisAggregator:
                 fluctuation_reason=fluctuation_reason,
                 key_explanation_needed=key_explanation_needed,
                 explanation_reason=explanation_reason,
+                policy_fund_breakdown=policy_fund_breakdown,
+                refund_amount=round(refund_amount, 2),
+                non_insured_amount=round(non_insured_amount, 2),
             )
             summaries.append(summary)
 
@@ -635,6 +847,8 @@ class MultiPolicyAnalysisAggregator:
                 drug = MultiPolicyDrugSummary(
                     drug_code=rec.drug_code,
                     drug_name=dname,
+                    is_separate_pay=drug_info.is_separate_pay if drug_info else False,
+                    is_non_insured=not (drug_info.is_insured if drug_info else True),
                 )
                 drug_map[rec.drug_code] = drug
 
@@ -654,6 +868,19 @@ class MultiPolicyAnalysisAggregator:
                 if r:
                     drug.policy_fund[policy_id] = drug.policy_fund.get(policy_id, 0.0) + r.fund_amount
 
+                if br and r:
+                    rec_bd = ReimbursementEngine.calculate_factor_effects(br, r, rec)
+                    if policy_id not in drug.policy_fund_breakdown:
+                        drug.policy_fund_breakdown[policy_id] = FundChangeBreakdown()
+                    bd = drug.policy_fund_breakdown[policy_id]
+                    bd.rate_change_effect += rec_bd.rate_change_effect
+                    bd.deductible_change_effect += rec_bd.deductible_change_effect
+                    bd.limit_change_effect += rec_bd.limit_change_effect
+                    bd.separate_pay_change_effect += rec_bd.separate_pay_change_effect
+                    bd.refund_effect += rec_bd.refund_effect
+                    bd.non_insured_effect += rec_bd.non_insured_effect
+                    bd.other_effect += rec_bd.other_effect
+
         for dcode, drug in drug_map.items():
             drug.patient_count = len(drug_patients.get(dcode, set()))
             drug.total_quantity = drug_qty.get(dcode, 0)
@@ -662,6 +889,15 @@ class MultiPolicyAnalysisAggregator:
                 pf = round(drug.policy_fund.get(pid, 0.0), 2)
                 drug.policy_fund[pid] = pf
                 drug.policy_fund_diff[pid] = round(pf - drug.baseline_fund, 2)
+                if pid in drug.policy_fund_breakdown:
+                    bd = drug.policy_fund_breakdown[pid]
+                    bd.rate_change_effect = round(bd.rate_change_effect, 2)
+                    bd.deductible_change_effect = round(bd.deductible_change_effect, 2)
+                    bd.limit_change_effect = round(bd.limit_change_effect, 2)
+                    bd.separate_pay_change_effect = round(bd.separate_pay_change_effect, 2)
+                    bd.refund_effect = round(bd.refund_effect, 2)
+                    bd.non_insured_effect = round(bd.non_insured_effect, 2)
+                    bd.other_effect = round(bd.other_effect, 2)
             diffs = list(drug.policy_fund_diff.values())
             if diffs:
                 drug.max_fund_diff = round(max(diffs), 2)
@@ -924,6 +1160,28 @@ class MultiPolicyAnalysisAggregator:
                     row[pid] = pm.self_vs_baseline_diff
             self_pay_change_matrix[ps.patient_id] = row
 
+        policy_fund_breakdown: Dict[str, FundChangeBreakdown] = {}
+        for policy_id in comparison_ids:
+            total_bd = FundChangeBreakdown()
+            for ps in patient_summaries:
+                bd = ps.policy_fund_breakdown.get(policy_id)
+                if bd:
+                    total_bd.rate_change_effect += bd.rate_change_effect
+                    total_bd.deductible_change_effect += bd.deductible_change_effect
+                    total_bd.limit_change_effect += bd.limit_change_effect
+                    total_bd.separate_pay_change_effect += bd.separate_pay_change_effect
+                    total_bd.refund_effect += bd.refund_effect
+                    total_bd.non_insured_effect += bd.non_insured_effect
+                    total_bd.other_effect += bd.other_effect
+            total_bd.rate_change_effect = round(total_bd.rate_change_effect, 2)
+            total_bd.deductible_change_effect = round(total_bd.deductible_change_effect, 2)
+            total_bd.limit_change_effect = round(total_bd.limit_change_effect, 2)
+            total_bd.separate_pay_change_effect = round(total_bd.separate_pay_change_effect, 2)
+            total_bd.refund_effect = round(total_bd.refund_effect, 2)
+            total_bd.non_insured_effect = round(total_bd.non_insured_effect, 2)
+            total_bd.other_effect = round(total_bd.other_effect, 2)
+            policy_fund_breakdown[policy_id] = total_bd
+
         report = MultiPolicyFinalReport(
             baseline_policy_name=self.policy_id_to_name[self.baseline_policy_id],
             comparison_policy_names=[
@@ -947,6 +1205,7 @@ class MultiPolicyAnalysisAggregator:
             ][:10],
             self_pay_change_matrix=self_pay_change_matrix,
             calculation_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            policy_fund_breakdown=policy_fund_breakdown,
         )
 
         return report

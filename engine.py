@@ -12,6 +12,7 @@ from models import (
     RecordStatus,
     InsuranceTier,
     DiseaseRecord,
+    FundChangeBreakdown,
 )
 
 
@@ -81,6 +82,8 @@ class ReimbursementEngine:
             if drug is None or not drug.is_insured:
                 result.self_amount = record.total_amount
                 result.calculation_path = "全额自付（非医保药品）"
+                result.is_non_insured = True
+                result.non_insured_amount = record.total_amount
                 return result
 
             inst_level = self._get_institution_level(record.institution_id)
@@ -213,13 +216,91 @@ class ReimbursementEngine:
             + result.fund_amount
         )
 
+    @staticmethod
+    def calculate_factor_effects(
+        old_result: SingleCalculationResult,
+        new_result: SingleCalculationResult,
+        record: PharmacyRecord,
+        old_policy: Optional[Policy] = None,
+        new_policy: Optional[Policy] = None,
+    ) -> FundChangeBreakdown:
+        breakdown = FundChangeBreakdown()
+        fund_diff = new_result.fund_amount - old_result.fund_amount
+
+        if record.is_refund or new_result.is_refund or old_result.is_refund:
+            breakdown.refund_effect = fund_diff
+            return breakdown
+
+        if new_result.is_non_insured or old_result.is_non_insured:
+            if old_result.is_non_insured and not new_result.is_non_insured:
+                breakdown.non_insured_effect = fund_diff
+            elif not old_result.is_non_insured and new_result.is_non_insured:
+                breakdown.non_insured_effect = fund_diff
+            else:
+                breakdown.non_insured_effect = 0.0
+            return breakdown
+
+        if old_result.is_separate_pay or new_result.is_separate_pay:
+            if old_result.is_separate_pay and new_result.is_separate_pay:
+                base = record.total_amount
+                old_rate = old_result.rate_applied
+                new_rate = new_result.rate_applied
+                breakdown.separate_pay_change_effect = base * (new_rate - old_rate)
+            elif not old_result.is_separate_pay and new_result.is_separate_pay:
+                breakdown.separate_pay_change_effect = fund_diff
+            else:
+                breakdown.separate_pay_change_effect = fund_diff
+
+            remaining = fund_diff - breakdown.separate_pay_change_effect
+            if abs(remaining) > 0.01:
+                breakdown.other_effect += remaining
+            return breakdown
+
+        base_amount = record.total_amount
+
+        old_deductible = old_result.deductible_applied
+        new_deductible = new_result.deductible_applied
+        old_rate = old_result.rate_applied
+        new_rate = new_result.rate_applied
+        old_limit_hit = old_result.limit_hit
+        new_limit_hit = new_result.limit_hit
+
+        calc_base_old = base_amount - old_deductible
+        calc_base_new = base_amount - new_deductible
+
+        rate_effect_without_limit = calc_base_old * (new_rate - old_rate)
+        deductible_effect = (old_deductible - new_deductible) * old_rate
+        deductible_rate_interaction = (old_deductible - new_deductible) * (new_rate - old_rate)
+
+        breakdown.rate_change_effect = rate_effect_without_limit
+        breakdown.deductible_change_effect = deductible_effect + deductible_rate_interaction
+
+        if old_limit_hit or new_limit_hit:
+            old_fund_without_limit = calc_base_old * old_rate
+            new_fund_without_limit = calc_base_new * new_rate
+            old_limit_effect = old_result.fund_amount - old_fund_without_limit
+            new_limit_effect = new_result.fund_amount - new_fund_without_limit
+            breakdown.limit_change_effect = new_limit_effect - old_limit_effect
+
+        total_calculated = (
+            breakdown.rate_change_effect
+            + breakdown.deductible_change_effect
+            + breakdown.limit_change_effect
+            + breakdown.separate_pay_change_effect
+        )
+        residual = fund_diff - total_calculated
+        if abs(residual) > 0.01:
+            breakdown.other_effect = residual
+
+        return breakdown
+
     def _build_refund_result(
         self,
         record: PharmacyRecord,
         orig_result: Optional[SingleCalculationResult],
     ) -> SingleCalculationResult:
         if orig_result is None:
-            return SingleCalculationResult(
+            res = SingleCalculationResult(
                 patient_id=record.patient_id,
                 record_id=record.record_id,
                 policy_name=self.policy.name,
@@ -230,9 +311,12 @@ class ReimbursementEngine:
                 rate_applied=0.0,
                 calculation_path="退费冲正（未找到原记录，按全额退费）",
                 error_msg="未找到关联的原记录",
+                is_refund=True,
             )
+            res.fund_breakdown.refund_effect = res.fund_amount
+            return res
 
-        return SingleCalculationResult(
+        res = SingleCalculationResult(
             patient_id=record.patient_id,
             record_id=record.record_id,
             policy_name=self.policy.name,
@@ -248,7 +332,12 @@ class ReimbursementEngine:
             is_separate_pay=orig_result.is_separate_pay,
             is_special_outpatient=orig_result.is_special_outpatient,
             is_general_outpatient=orig_result.is_general_outpatient,
+            is_refund=True,
+            is_non_insured=orig_result.is_non_insured,
+            non_insured_amount=-orig_result.non_insured_amount,
         )
+        res.fund_breakdown.refund_effect = res.fund_amount
+        return res
 
     def calculate_patient(
         self, patient: Patient, records: List[PharmacyRecord]
