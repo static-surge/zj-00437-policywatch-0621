@@ -117,6 +117,191 @@ def create_policies() -> tuple[Policy, Policy]:
     return old_policy, new_policy
 
 
+def create_all_policies() -> list[Policy]:
+    disease_catalog = {
+        "DIABETES": {"name": "糖尿病", "special": True},
+        "HYPERTENSION": {"name": "高血压", "special": True},
+        "CANCER": {"name": "恶性肿瘤", "special": True},
+        "KIDNEY_DIALYSIS": {"name": "透析", "special": True},
+        "COMMON_COLD": {"name": "感冒", "special": False},
+        "GASTRITIS": {"name": "胃炎", "special": False},
+    }
+
+    baseline_employee = InsuranceTier(
+        insurance_type=InsuranceType.EMPLOYEE,
+        name="职工医保",
+        deductible=1000.0,
+        reimbursement_rate_primary=0.75,
+        reimbursement_rate_secondary=0.70,
+        reimbursement_rate_tertiary=0.65,
+        annual_limit=20000.0,
+        separate_pay_drugs=["DRUG008"],
+        separate_pay_rate=0.80,
+        outpatient_special_deductible=500.0,
+        outpatient_special_rate=0.85,
+        outpatient_special_limit=50000.0,
+    )
+    baseline_resident = InsuranceTier(
+        insurance_type=InsuranceType.RESIDENT,
+        name="居民医保",
+        deductible=500.0,
+        reimbursement_rate_primary=0.55,
+        reimbursement_rate_secondary=0.50,
+        reimbursement_rate_tertiary=0.45,
+        annual_limit=8000.0,
+        separate_pay_drugs=[],
+        separate_pay_rate=0.0,
+        outpatient_special_deductible=300.0,
+        outpatient_special_rate=0.70,
+        outpatient_special_limit=20000.0,
+    )
+    baseline = Policy(
+        policy_id="POL_BASELINE",
+        name="基线政策（2025版）",
+        effective_date=date(2025, 1, 1),
+        tiers={
+            "EMPLOYEE_BASIC": baseline_employee,
+            "RESIDENT_BASIC": baseline_resident,
+        },
+        disease_catalog=disease_catalog,
+        general_outpatient_rate=0.50,
+        general_outpatient_limit=2000.0,
+        special_drugs=["DRUG008", "DRUG009", "DRUG010"],
+        chronic_drugs=["DRUG001", "DRUG002", "DRUG003"],
+    )
+
+    b_employee = InsuranceTier(
+        insurance_type=InsuranceType.EMPLOYEE,
+        name="职工医保",
+        deductible=900.0,
+        reimbursement_rate_primary=0.77,
+        reimbursement_rate_secondary=0.72,
+        reimbursement_rate_tertiary=0.67,
+        annual_limit=24000.0,
+        separate_pay_drugs=["DRUG008"],
+        separate_pay_rate=0.82,
+        outpatient_special_deductible=450.0,
+        outpatient_special_rate=0.87,
+        outpatient_special_limit=60000.0,
+    )
+    b_resident = InsuranceTier(
+        insurance_type=InsuranceType.RESIDENT,
+        name="居民医保",
+        deductible=450.0,
+        reimbursement_rate_primary=0.57,
+        reimbursement_rate_secondary=0.52,
+        reimbursement_rate_tertiary=0.47,
+        annual_limit=10000.0,
+        separate_pay_drugs=[],
+        separate_pay_rate=0.0,
+        outpatient_special_deductible=280.0,
+        outpatient_special_rate=0.73,
+        outpatient_special_limit=25000.0,
+    )
+    plan_b = Policy(
+        policy_id="POL_PLAN_B",
+        name="方案B（保守稳健版）",
+        effective_date=date(2026, 1, 1),
+        tiers={
+            "EMPLOYEE_BASIC": b_employee,
+            "RESIDENT_BASIC": b_resident,
+        },
+        disease_catalog=disease_catalog,
+        general_outpatient_rate=0.52,
+        general_outpatient_limit=2400.0,
+        special_drugs=["DRUG008", "DRUG009", "DRUG010"],
+        chronic_drugs=["DRUG001", "DRUG002", "DRUG003"],
+    )
+
+    c_employee = InsuranceTier(
+        insurance_type=InsuranceType.EMPLOYEE,
+        name="职工医保",
+        deductible=600.0,
+        reimbursement_rate_primary=0.88,
+        reimbursement_rate_secondary=0.83,
+        reimbursement_rate_tertiary=0.78,
+        annual_limit=50000.0,
+        separate_pay_drugs=["DRUG008", "DRUG009", "DRUG010"],
+        separate_pay_rate=0.92,
+        outpatient_special_deductible=100.0,
+        outpatient_special_rate=0.95,
+        outpatient_special_limit=120000.0,
+    )
+    c_resident = InsuranceTier(
+        insurance_type=InsuranceType.RESIDENT,
+        name="居民医保",
+        deductible=200.0,
+        reimbursement_rate_primary=0.70,
+        reimbursement_rate_secondary=0.65,
+        reimbursement_rate_tertiary=0.60,
+        annual_limit=20000.0,
+        separate_pay_drugs=["DRUG008", "DRUG009"],
+        separate_pay_rate=0.85,
+        outpatient_special_deductible=100.0,
+        outpatient_special_rate=0.88,
+        outpatient_special_limit=60000.0,
+    )
+    plan_c = Policy(
+        policy_id="POL_PLAN_C",
+        name="方案C（激进惠民版）",
+        effective_date=date(2026, 1, 1),
+        tiers={
+            "EMPLOYEE_BASIC": c_employee,
+            "RESIDENT_BASIC": c_resident,
+        },
+        disease_catalog=disease_catalog,
+        general_outpatient_rate=0.65,
+        general_outpatient_limit=5000.0,
+        special_drugs=["DRUG008", "DRUG009", "DRUG010", "DRUG011", "DRUG012"],
+        chronic_drugs=["DRUG001", "DRUG002", "DRUG003", "DRUG004", "DRUG014", "DRUG015"],
+    )
+
+    d_employee = InsuranceTier(
+        insurance_type=InsuranceType.EMPLOYEE,
+        name="职工医保",
+        deductible=800.0,
+        reimbursement_rate_primary=0.90,
+        reimbursement_rate_secondary=0.72,
+        reimbursement_rate_tertiary=0.60,
+        annual_limit=28000.0,
+        separate_pay_drugs=["DRUG008", "DRUG009"],
+        separate_pay_rate=0.85,
+        outpatient_special_deductible=300.0,
+        outpatient_special_rate=0.90,
+        outpatient_special_limit=80000.0,
+    )
+    d_resident = InsuranceTier(
+        insurance_type=InsuranceType.RESIDENT,
+        name="居民医保",
+        deductible=300.0,
+        reimbursement_rate_primary=0.72,
+        reimbursement_rate_secondary=0.52,
+        reimbursement_rate_tertiary=0.40,
+        annual_limit=11000.0,
+        separate_pay_drugs=["DRUG008"],
+        separate_pay_rate=0.75,
+        outpatient_special_deductible=200.0,
+        outpatient_special_rate=0.80,
+        outpatient_special_limit=35000.0,
+    )
+    plan_d = Policy(
+        policy_id="POL_PLAN_D",
+        name="方案D（分级引导版）",
+        effective_date=date(2026, 1, 1),
+        tiers={
+            "EMPLOYEE_BASIC": d_employee,
+            "RESIDENT_BASIC": d_resident,
+        },
+        disease_catalog=disease_catalog,
+        general_outpatient_rate=0.55,
+        general_outpatient_limit=3000.0,
+        special_drugs=["DRUG008", "DRUG009", "DRUG010", "DRUG011"],
+        chronic_drugs=["DRUG001", "DRUG002", "DRUG003", "DRUG004"],
+    )
+
+    return [baseline, plan_b, plan_c, plan_d]
+
+
 def create_drugs() -> Dict[str, DrugInfo]:
     return {
         "DRUG001": DrugInfo(
@@ -1039,3 +1224,12 @@ def get_all_sample_data():
     patients = create_patients()
     records = create_records()
     return old_policy, new_policy, drugs, institutions, patients, records
+
+
+def get_all_sample_data_multi_policy():
+    all_policies = create_all_policies()
+    drugs = create_drugs()
+    institutions = create_institutions()
+    patients = create_patients()
+    records = create_records()
+    return all_policies, drugs, institutions, patients, records

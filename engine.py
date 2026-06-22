@@ -326,3 +326,43 @@ class DualPolicySimulator:
         new_results = self.new_engine.calculate_all(self.patients, self.records)
 
         return old_results, new_results
+
+
+class MultiPolicySimulator:
+    def __init__(
+        self,
+        policies: List[Policy],
+        drugs: Dict[str, DrugInfo],
+        institutions: Dict[str, Institution],
+    ):
+        if len(policies) < 2:
+            raise ValueError("至少需要提供 2 套政策（基线 + 备选）")
+        self.policies = policies
+        self.baseline_policy = policies[0]
+        self.comparison_policies = policies[1:]
+        self.engines: Dict[str, ReimbursementEngine] = {}
+        for p in policies:
+            self.engines[p.policy_id] = ReimbursementEngine(p, drugs, institutions)
+        self.patients: Dict[str, Patient] = {}
+        self.records: List[PharmacyRecord] = []
+
+    def load_data(
+        self,
+        patients: Dict[str, Patient],
+        records: List[PharmacyRecord],
+    ):
+        self.patients = patients
+        self.records = records
+
+    def run_simulation(
+        self,
+    ) -> Dict[str, Dict[str, Dict[str, SingleCalculationResult]]]:
+        all_results: Dict[str, Dict[str, Dict[str, SingleCalculationResult]]] = {}
+        for p in self.policies:
+            engine = self.engines[p.policy_id]
+            engine.reset_accumulations()
+            all_results[p.policy_id] = engine.calculate_all(self.patients, self.records)
+        return all_results
+
+    def policy_name_map(self) -> Dict[str, str]:
+        return {p.policy_id: p.name for p in self.policies}

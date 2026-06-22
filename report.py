@@ -1,4 +1,16 @@
-from models import FinalReport, PatientSummary, DrugSummary, DiseaseSummary, InstitutionSummary, InsuranceSummary
+from models import (
+    FinalReport,
+    PatientSummary,
+    DrugSummary,
+    DiseaseSummary,
+    InstitutionSummary,
+    InsuranceSummary,
+    MultiPolicyFinalReport,
+    PolicyVersionMetrics,
+    MultiPolicyPatientSummary,
+    MultiPolicyDrugSummary,
+    MultiPolicyInstitutionSummary,
+)
 
 
 def money(n: float) -> str:
@@ -198,4 +210,259 @@ class ReportFormatter:
             lines.append(f"  需重点解释人群: {len(report.key_population)} 人")
         if report.abnormal_cases:
             lines.append(f"  异常波动案例: {len(report.abnormal_cases)} 例")
+        return "\n".join(lines)
+
+
+class MultiPolicyReportFormatter:
+    @staticmethod
+    def _stars(score: float) -> str:
+        if score >= 85:
+            return "★★★★★"
+        elif score >= 70:
+            return "★★★★☆"
+        elif score >= 55:
+            return "★★★☆☆"
+        elif score >= 40:
+            return "★★☆☆☆"
+        else:
+            return "★☆☆☆☆"
+
+    @staticmethod
+    def format_text_report(report: MultiPolicyFinalReport) -> str:
+        sections = []
+        sections.append(_section_header("医保政策多方案对比分析报告"))
+        sections.append(f"\n  计算时间：{report.calculation_timestamp}")
+        sections.append(f"  基线政策：【{report.baseline_policy_name}】")
+        sections.append(f"  对比方案：{' / '.join(report.comparison_policy_names)}")
+
+        sections.append(_section_header("一、政策方案综合评分与排名"))
+        rank_header = (
+            f"  {'排名':>4s} {'政策方案':<24s} {'综合评分':>10s} {'评级':<8s} "
+            f"{'稳定分':>8s} {'基金风控分':>10s} {'受益率':>8s} {'基金新增':>14s} {'平均自付降幅':>12s}"
+        )
+        sections.append(rank_header)
+        sections.append("  " + "-" * 120)
+        for rank, pid in enumerate(report.policy_rankings, 1):
+            pm: PolicyVersionMetrics = report.policy_metrics[pid]
+            line = (
+                f"  {rank:>3d}. "
+                f"{pm.policy_name:<24s} "
+                f"{pm.overall_score:>8.2f}  "
+                f"{MultiPolicyReportFormatter._stars(pm.overall_score):<8s} "
+                f"{pm.stability_score:>6.0f}   "
+                f"{pm.fund_risk_score:>8.0f}     "
+                f"{pct(pm.beneficiary_rate):>8s} "
+                f"{sign_money(pm.total_fund_vs_baseline):>14s} "
+                f"{pct(pm.avg_self_reduction):>12s}"
+            )
+            sections.append(line)
+
+        sections.append(_section_header("二、各方案详细指标对比"))
+        sections.append("")
+        for pid in report.policy_rankings:
+            pm: PolicyVersionMetrics = report.policy_metrics[pid]
+            sections.append(f"  ▌ {pm.policy_name}")
+            sections.append(f"    · 综合评分：{pm.overall_score:.2f} / 100  {MultiPolicyReportFormatter._stars(pm.overall_score)}")
+            sections.append(f"    · 稳定性评分：{pm.stability_score:.0f} / 100")
+            sections.append(f"      - 患者自付降幅标准差：{pm.self_reduction_std:.4f}（越小越稳）")
+            sections.append(f"      - 高值药品基金波动系数：{pm.high_cost_drug_volatility:.4f}（越小越稳）")
+            sections.append(f"      - 机构分流指数：{pm.institution_diversion_index:.4f}（越小越稳）")
+            sections.append(f"      - 异常波动案例数：{pm.abnormal_case_count} 例")
+            sections.append(f"    · 基金风控评分：{pm.fund_risk_score:.0f} / 100")
+            sections.append(f"      - 基金较基线新增：{sign_money(pm.total_fund_vs_baseline)}")
+            sections.append(f"      - 患者基金增加额标准差：{money(pm.fund_increase_std)}（离散度）")
+            sections.append(f"      - 需重点解释人群：{pm.key_population_count} 人")
+            sections.append(f"    · 受益情况：")
+            sections.append(f"      - 受益患者：{pm.beneficiary_count} / {pm.total_patients} 人（{pct(pm.beneficiary_rate)}）")
+            sections.append(f"      - 平均自付降幅：{pct(pm.avg_self_reduction)}")
+            sections.append("")
+
+        sections.append(_section_header("三、每位患者在各方案下的自付变化"))
+        policy_display_names = [report.baseline_policy_name] + [
+            report.policy_metrics[pid].policy_name for pid in report.policy_rankings
+        ]
+        policy_ids_ordered = [list(report.policy_metrics.keys())[0]] + report.policy_rankings
+        baseline_pid = policy_ids_ordered[0]
+
+        col_w = 14
+        header_parts = [f"{'患者':<10s} {'参保':<6s}"]
+        for pname in policy_display_names:
+            short = pname
+            if len(short) > 12:
+                short = short[:11] + "…"
+            header_parts.append(f"{short:>{col_w}s}")
+        header_parts.append(f"{'最优方案':<18s}")
+        header_parts.append(f"{'自付跨度':>{col_w}s}")
+        sections.append("  " + " ".join(header_parts))
+        sections.append("  " + "-" * (10 + 6 + (col_w + 1) * len(policy_display_names) + 18 + col_w))
+
+        for ps in report.patient_breakdown:
+            row_parts = [f"{ps.patient_name:<10s} {ps.insurance_type:<6s}"]
+            for pid in policy_ids_ordered:
+                pm = ps.policy_metrics.get(pid)
+                if pm:
+                    if pid == baseline_pid:
+                        row_parts.append(f"{money(pm.total_self):>{col_w}s}")
+                    else:
+                        row_parts.append(f"{sign_money(pm.self_vs_baseline_diff):>{col_w}s}")
+                else:
+                    row_parts.append(f"{'N/A':>{col_w}s}")
+            best_short = ps.best_policy
+            if len(best_short) > 16:
+                best_short = best_short[:15] + "…"
+            row_parts.append(f"{best_short:<18s}")
+            row_parts.append(f"{money(ps.self_diff_range):>{col_w}s}")
+            sections.append("  " + " ".join(row_parts))
+
+        sections.append(_section_header("四、重点药品基金支出波动分析"))
+        if report.high_volatility_drugs:
+            drug_header = (
+                f"  {'药品名称':<18s} {'患者数':>6s} {'基线基金':>14s} "
+                f"{'最大增额':>14s} {'最小增额':>14s} {'波动标准差':>14s}"
+            )
+            sections.append(drug_header)
+            sections.append("  " + "-" * 90)
+            for drug in report.high_volatility_drugs:
+                line = (
+                    f"  {drug.drug_name:<18s} "
+                    f"{drug.patient_count:>5d}人 "
+                    f"{money(drug.baseline_fund):>14s} "
+                    f"{sign_money(drug.max_fund_diff):>14s} "
+                    f"{sign_money(drug.min_fund_diff):>14s} "
+                    f"{money(drug.fund_volatility):>14s}"
+                )
+                sections.append(line)
+
+            sections.append("")
+            sections.append("  各药品在不同方案下的基金支出变化明细：")
+            sections.append("")
+            for drug in report.high_volatility_drugs:
+                sections.append(f"  ▌ {drug.drug_name}（{drug.drug_code}）· 患者{drug.patient_count}人 · 总量{drug.total_quantity}")
+                for pid in report.policy_rankings:
+                    pname = report.policy_metrics[pid].policy_name
+                    diff = drug.policy_fund_diff.get(pid, 0.0)
+                    sections.append(f"    - {pname}: {sign_money(diff)}")
+                sections.append("")
+        else:
+            sections.append("\n  未检测到基金波动较大的重点药品。")
+
+        sections.append(_section_header("五、机构基金分流差异"))
+        if report.institution_diversion_detail:
+            inst_header = (
+                f"  {'机构名称':<22s} {'等级':<6s} {'基线基金':>14s} "
+                f"{'最大份额变动':>14s}"
+            )
+            sections.append(inst_header)
+            sections.append("  " + "-" * 62)
+            for inst in report.institution_diversion_detail:
+                line = (
+                    f"  {inst.institution_name:<22s} "
+                    f"{inst.level:<6s} "
+                    f"{money(inst.baseline_fund):>14s} "
+                    f"{pct(inst.share_change_max):>14s}"
+                )
+                sections.append(line)
+
+            sections.append("")
+            sections.append("  各机构在不同方案下的基金份额变化：")
+            sections.append("")
+            for inst in report.institution_diversion_detail:
+                sections.append(f"  ▌ {inst.institution_name}（{inst.level}）")
+                base_share = inst.fund_share_baseline.get(baseline_pid, 0.0)
+                sections.append(f"    - 基线份额：{pct(base_share)}")
+                for pid in report.policy_rankings:
+                    pname = report.policy_metrics[pid].policy_name
+                    share_map = inst.policy_fund_share.get(pid, {})
+                    share = share_map.get(inst.institution_id, 0.0)
+                    diff = share - base_share
+                    sign = "+" if diff >= 0 else ""
+                    sections.append(f"    - {pname}: {pct(share)}（{sign}{pct(diff)}）")
+                sections.append("")
+        else:
+            sections.append("\n  各方案下机构基金份额变化较小，未出现明显分流。")
+
+        sections.append(_section_header("六、需要人工解释的重点人群"))
+        if report.patients_needing_explanation:
+            for i, ps in enumerate(report.patients_needing_explanation, 1):
+                sections.append(f"\n  第{i}位：{ps.patient_name}（{ps.patient_id}）· {ps.insurance_type}")
+                sections.append(f"    购药记录：{ps.record_count} 笔    基线自付：{money(ps.baseline_total_self)}    基线基金：{money(ps.baseline_total_fund)}")
+                sections.append(f"    最优方案：{ps.best_policy}    最差方案：{ps.worst_policy}")
+                sections.append(f"    各方案自付跨度：{money(ps.self_diff_range)}    各方案基金跨度：{money(ps.fund_diff_range)}")
+                sections.append(f"    解释原因：{ps.explanation_reason}")
+                sections.append("    各方案明细：")
+                for pid in policy_ids_ordered:
+                    pm = ps.policy_metrics.get(pid)
+                    if pm:
+                        if pid == baseline_pid:
+                            sections.append(f"      - {pm.policy_name}: 自付 {money(pm.total_self)} / 基金 {money(pm.total_fund)}")
+                        else:
+                            sections.append(
+                                f"      - {pm.policy_name}: 自付变化 {sign_money(pm.self_vs_baseline_diff)}（降幅{pct(pm.self_reduction_rate)}）"
+                                f" / 基金变化 {sign_money(pm.fund_vs_baseline_diff)}"
+                            )
+                if ps.abnormal_fluctuation:
+                    sections.append(f"    ⚠ 异常波动：{ps.fluctuation_reason}")
+        else:
+            sections.append("\n  未识别到需要重点解释的人群。")
+
+        sections.append(_section_header("七、结论：哪版政策更稳？"))
+        if report.policy_rankings:
+            best_pid = report.policy_rankings[0]
+            best_pm = report.policy_metrics[best_pid]
+            sections.append(f"\n  【推荐方案】{best_pm.policy_name}")
+            sections.append(f"    综合评分：{best_pm.overall_score:.2f} / 100  {MultiPolicyReportFormatter._stars(best_pm.overall_score)}")
+            sections.append(f"    稳定性评分：{best_pm.stability_score:.0f} / 100（患者自付波动小、药品基金稳、机构分流弱）")
+            sections.append(f"    基金风控评分：{best_pm.fund_risk_score:.0f} / 100（基金新增可控、离散度低、需解释人群少）")
+            sections.append(f"    患者受益率：{pct(best_pm.beneficiary_rate)}，平均自付降幅：{pct(best_pm.avg_self_reduction)}")
+            sections.append(f"    基金较基线新增：{sign_money(best_pm.total_fund_vs_baseline)}")
+
+            if len(report.policy_rankings) >= 2:
+                second_pid = report.policy_rankings[1]
+                second_pm = report.policy_metrics[second_pid]
+                gap = best_pm.overall_score - second_pm.overall_score
+                sections.append(f"\n  与第二名【{second_pm.policy_name}】的差距：{gap:.2f} 分")
+
+            sections.append("\n  各方案稳定性排序（从稳到不稳）：")
+            stable_sorted = sorted(
+                report.policy_rankings,
+                key=lambda pid: report.policy_metrics[pid].stability_score,
+                reverse=True,
+            )
+            for idx, pid in enumerate(stable_sorted, 1):
+                pm = report.policy_metrics[pid]
+                sections.append(f"    {idx}. {pm.policy_name}（稳定分 {pm.stability_score:.0f}）")
+
+            sections.append("\n  各方案基金风险排序（风险从低到高）：")
+            risk_sorted = sorted(
+                report.policy_rankings,
+                key=lambda pid: report.policy_metrics[pid].fund_risk_score,
+                reverse=True,
+            )
+            for idx, pid in enumerate(risk_sorted, 1):
+                pm = report.policy_metrics[pid]
+                sections.append(f"    {idx}. {pm.policy_name}（风控分 {pm.fund_risk_score:.0f}，基金新增 {sign_money(pm.total_fund_vs_baseline)}）")
+        else:
+            sections.append("\n  无可对比方案。")
+
+        sections.append("\n" + "=" * 80)
+        sections.append("  报告结束")
+        sections.append("=" * 80 + "\n")
+
+        return "\n".join(sections)
+
+    @staticmethod
+    def format_summary(report: MultiPolicyFinalReport) -> str:
+        lines = []
+        lines.append("【医保政策多方案对比 - 执行摘要】")
+        lines.append(f"  基线政策: {report.baseline_policy_name}")
+        lines.append(f"  对比方案: {', '.join(report.comparison_policy_names)}")
+        lines.append(f"  患者总数: {len(report.patient_breakdown)}")
+        if report.policy_rankings:
+            best_pid = report.policy_rankings[0]
+            best_pm = report.policy_metrics[best_pid]
+            lines.append(f"  ★ 推荐方案: {best_pm.policy_name}（综合 {best_pm.overall_score:.1f}，稳定 {best_pm.stability_score:.0f}，风控 {best_pm.fund_risk_score:.0f}）")
+            lines.append(f"    - 受益率 {pct(best_pm.beneficiary_rate)} | 基金新增 {sign_money(best_pm.total_fund_vs_baseline)} | 平均自付降幅 {pct(best_pm.avg_self_reduction)}")
+        lines.append(f"  需解释人群: {len(report.patients_needing_explanation)} 人")
+        lines.append(f"  高波动药品: {len(report.high_volatility_drugs)} 种")
+        lines.append(f"  机构分流明显: {len(report.institution_diversion_detail)} 家")
         return "\n".join(lines)

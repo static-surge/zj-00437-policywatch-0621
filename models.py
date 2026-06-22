@@ -261,3 +261,98 @@ class FinalReport:
     top_fund_increase_drugs: List[DrugSummary] = field(default_factory=list)
     patient_breakdown: List[PatientSummary] = field(default_factory=list)
     calculation_timestamp: str = ""
+
+
+@dataclass
+class PatientPolicyMetric:
+    policy_name: str
+    total_self: float = 0.0
+    total_fund: float = 0.0
+    self_vs_baseline_diff: float = 0.0
+    fund_vs_baseline_diff: float = 0.0
+    self_reduction_rate: float = 0.0
+    is_beneficiary: bool = False
+
+
+@dataclass
+class MultiPolicyPatientSummary:
+    patient_id: str
+    patient_name: str
+    insurance_type: str
+    record_count: int = 0
+    baseline_total_self: float = 0.0
+    baseline_total_fund: float = 0.0
+    policy_metrics: Dict[str, PatientPolicyMetric] = field(default_factory=dict)
+    best_policy: str = ""
+    worst_policy: str = ""
+    self_diff_range: float = 0.0
+    fund_diff_range: float = 0.0
+    abnormal_fluctuation: bool = False
+    fluctuation_reason: str = ""
+    key_explanation_needed: bool = False
+    explanation_reason: str = ""
+
+
+@dataclass
+class MultiPolicyDrugSummary:
+    drug_code: str
+    drug_name: str
+    patient_count: int = 0
+    total_quantity: int = 0
+    baseline_fund: float = 0.0
+    policy_fund: Dict[str, float] = field(default_factory=dict)
+    policy_fund_diff: Dict[str, float] = field(default_factory=dict)
+    max_fund_diff: float = 0.0
+    min_fund_diff: float = 0.0
+    fund_volatility: float = 0.0
+
+
+@dataclass
+class MultiPolicyInstitutionSummary:
+    institution_id: str
+    institution_name: str
+    level: str
+    patient_count: int = 0
+    record_count: int = 0
+    baseline_fund: float = 0.0
+    policy_fund: Dict[str, float] = field(default_factory=dict)
+    policy_fund_diff: Dict[str, float] = field(default_factory=dict)
+    fund_share_baseline: Dict[str, float] = field(default_factory=dict)
+    policy_fund_share: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    share_change_max: float = 0.0
+
+
+@dataclass
+class PolicyVersionMetrics:
+    policy_name: str
+    policy_id: str
+    total_patients: int = 0
+    beneficiary_count: int = 0
+    beneficiary_rate: float = 0.0
+    total_fund_vs_baseline: float = 0.0
+    avg_self_reduction: float = 0.0
+    self_reduction_std: float = 0.0
+    fund_increase_std: float = 0.0
+    abnormal_case_count: int = 0
+    key_population_count: int = 0
+    high_cost_drug_volatility: float = 0.0
+    institution_diversion_index: float = 0.0
+    stability_score: float = 0.0
+    fund_risk_score: float = 0.0
+    overall_score: float = 0.0
+
+
+@dataclass
+class MultiPolicyFinalReport:
+    baseline_policy_name: str
+    comparison_policy_names: List[str] = field(default_factory=list)
+    policy_metrics: Dict[str, PolicyVersionMetrics] = field(default_factory=dict)
+    policy_rankings: List[str] = field(default_factory=list)
+    patient_breakdown: List[MultiPolicyPatientSummary] = field(default_factory=list)
+    drug_breakdown: List[MultiPolicyDrugSummary] = field(default_factory=list)
+    institution_breakdown: List[MultiPolicyInstitutionSummary] = field(default_factory=list)
+    patients_needing_explanation: List[MultiPolicyPatientSummary] = field(default_factory=list)
+    high_volatility_drugs: List[MultiPolicyDrugSummary] = field(default_factory=list)
+    institution_diversion_detail: List[MultiPolicyInstitutionSummary] = field(default_factory=list)
+    self_pay_change_matrix: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    calculation_timestamp: str = ""

@@ -1,6 +1,7 @@
 from typing import Dict, List, Set
 from collections import defaultdict
 from datetime import datetime
+import math
 
 def money(n: float) -> str:
     return f"¥{n:,.2f}"
@@ -17,6 +18,12 @@ from models import (
     FinalReport,
     DrugInfo,
     Institution,
+    PatientPolicyMetric,
+    MultiPolicyPatientSummary,
+    MultiPolicyDrugSummary,
+    MultiPolicyInstitutionSummary,
+    PolicyVersionMetrics,
+    MultiPolicyFinalReport,
 )
 
 
@@ -397,6 +404,548 @@ class AnalysisAggregator:
             top_beneficiaries=top_beneficiaries,
             top_fund_increase_drugs=top_fund_increase_drugs,
             patient_breakdown=sorted(patient_summaries, key=lambda p: p.patient_id),
+            calculation_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+        return report
+
+
+class MultiPolicyAnalysisAggregator:
+    def __init__(
+        self,
+        patients: Dict[str, Patient],
+        records: List[PharmacyRecord],
+        drugs: Dict[str, DrugInfo],
+        institutions: Dict[str, Institution],
+        disease_name_map: Dict[str, str],
+        policy_id_to_name: Dict[str, str],
+        baseline_policy_id: str,
+    ):
+        self.patients = patients
+        self.records = records
+        self.drugs = drugs
+        self.institutions = institutions
+        self.disease_name_map = disease_name_map
+        self.policy_id_to_name = policy_id_to_name
+        self.baseline_policy_id = baseline_policy_id
+        self.comparison_policy_ids = [
+            pid for pid in policy_id_to_name.keys() if pid != baseline_policy_id
+        ]
+
+        self.records_by_patient: Dict[str, List[PharmacyRecord]] = defaultdict(list)
+        for r in records:
+            self.records_by_patient[r.patient_id].append(r)
+
+    def _calc_std(self, values: List[float]) -> float:
+        if len(values) < 2:
+            return 0.0
+        mean = sum(values) / len(values)
+        variance = sum((v - mean) ** 2 for v in values) / len(values)
+        return math.sqrt(variance)
+
+    def build_patient_summaries(
+        self,
+        all_results: Dict[str, Dict[str, Dict[str, SingleCalculationResult]]],
+    ) -> List[MultiPolicyPatientSummary]:
+        summaries: List[MultiPolicyPatientSummary] = []
+
+        baseline_results = all_results[self.baseline_policy_id]
+
+        for pid, patient in self.patients.items():
+            patient_records = self.records_by_patient.get(pid, [])
+            valid_records = [r for r in patient_records if not r.is_refund]
+            record_count = len(valid_records)
+            if record_count == 0:
+                continue
+
+            baseline_p_results = baseline_results.get(pid, {})
+            baseline_total_self = 0.0
+            baseline_total_fund = 0.0
+            for rec in patient_records:
+                br = baseline_p_results.get(rec.record_id)
+                if br:
+                    baseline_total_self += br.self_amount
+                    baseline_total_fund += br.fund_amount
+
+            policy_metrics: Dict[str, PatientPolicyMetric] = {}
+            for policy_id in self.policy_id_to_name.keys():
+                pname = self.policy_id_to_name[policy_id]
+                policy_results = all_results.get(policy_id, {})
+                p_p_results = policy_results.get(pid, {})
+                total_self = 0.0
+                total_fund = 0.0
+                for rec in patient_records:
+                    r = p_p_results.get(rec.record_id)
+                    if r:
+                        total_self += r.self_amount
+                        total_fund += r.fund_amount
+                self_diff = baseline_total_self - total_self
+                fund_diff = total_fund - baseline_total_fund
+                self_reduction_rate = 0.0
+                if baseline_total_self > 0:
+                    self_reduction_rate = self_diff / baseline_total_self
+                is_beneficiary = self_diff > 0.0
+                policy_metrics[policy_id] = PatientPolicyMetric(
+                    policy_name=pname,
+                    total_self=round(total_self, 2),
+                    total_fund=round(total_fund, 2),
+                    self_vs_baseline_diff=round(self_diff, 2),
+                    fund_vs_baseline_diff=round(fund_diff, 2),
+                    self_reduction_rate=round(self_reduction_rate, 4),
+                    is_beneficiary=is_beneficiary,
+                )
+
+            comp_metrics = [
+                m for pid_m, m in policy_metrics.items()
+                if pid_m != self.baseline_policy_id
+            ]
+            if comp_metrics:
+                best = max(comp_metrics, key=lambda m: m.self_vs_baseline_diff)
+                worst = min(comp_metrics, key=lambda m: m.self_vs_baseline_diff)
+                best_policy = best.policy_name
+                worst_policy = worst.policy_name
+                self_diffs = [m.self_vs_baseline_diff for m in comp_metrics]
+                fund_diffs = [m.fund_vs_baseline_diff for m in comp_metrics]
+                self_diff_range = round(max(self_diffs) - min(self_diffs), 2)
+                fund_diff_range = round(max(fund_diffs) - min(fund_diffs), 2)
+            else:
+                best_policy = ""
+                worst_policy = ""
+                self_diff_range = 0.0
+                fund_diff_range = 0.0
+
+            abnormal_fluctuation = False
+            fluctuation_reason = ""
+            if baseline_total_fund > 300:
+                for m in comp_metrics:
+                    if baseline_total_fund > 0:
+                        pct_change = m.fund_vs_baseline_diff / baseline_total_fund
+                        if abs(pct_change) > 0.5:
+                            abnormal_fluctuation = True
+                            direction = "增幅" if pct_change > 0 else "降幅"
+                            msg = f"{m.policy_name}基金{direction}{abs(pct_change):.0%}"
+                            if fluctuation_reason:
+                                fluctuation_reason += "；"
+                            fluctuation_reason += msg
+
+            if baseline_total_self > 0:
+                for m in comp_metrics:
+                    if m.self_reduction_rate > 0.4:
+                        abnormal_fluctuation = True
+                        msg = f"{m.policy_name}自付下降{m.self_reduction_rate:.0%}"
+                        if fluctuation_reason:
+                            fluctuation_reason += "；"
+                        fluctuation_reason += msg
+
+            if self_diff_range > 2000:
+                abnormal_fluctuation = True
+                msg = f"各方案自付差异跨度大({money(self_diff_range)})"
+                if fluctuation_reason:
+                    fluctuation_reason += "；"
+                fluctuation_reason += msg
+
+            key_explanation_needed = False
+            explanation_reason = ""
+            active_diseases = patient.get_active_diseases(
+                max(r.transaction_date for r in patient_records)
+            )
+            has_special = any(d.special_outpatient for d in active_diseases)
+            has_disease_but_unfiled = False
+            for d in active_diseases:
+                if d.disease_code in {"DIABETES", "HYPERTENSION", "CANCER", "KIDNEY_DIALYSIS"}:
+                    if not d.special_outpatient:
+                        has_disease_but_unfiled = True
+                        break
+
+            non_baseline_beneficiary = any(m.is_beneficiary for m in comp_metrics)
+            if has_special and not non_baseline_beneficiary:
+                key_explanation_needed = True
+                explanation_reason = "已备案门诊特殊病种但在所有备选方案中均未明显受益"
+
+            if patient.insurance_type.value == "居民":
+                for m in comp_metrics:
+                    if m.fund_vs_baseline_diff < -100:
+                        key_explanation_needed = True
+                        msg = f"{m.policy_name}下居民医保基金支出反而下降"
+                        if explanation_reason:
+                            explanation_reason += "；"
+                        explanation_reason += msg
+                        break
+
+            if not has_special and baseline_total_self > 5000:
+                key_explanation_needed = True
+                if explanation_reason:
+                    explanation_reason += "；"
+                explanation_reason += "年度自付超5千但未备案特殊病种（建议办理备案）"
+
+            if has_disease_but_unfiled:
+                key_explanation_needed = True
+                if explanation_reason:
+                    explanation_reason += "；"
+                explanation_reason += "患有慢性病/重病但未备案门诊特殊病种"
+
+            if baseline_total_self > 10000:
+                key_explanation_needed = True
+                if explanation_reason:
+                    explanation_reason += "；"
+                explanation_reason += f"年度自付总额较高({money(baseline_total_self)})，需重点关注"
+
+            if self_diff_range > 3000:
+                key_explanation_needed = True
+                if explanation_reason:
+                    explanation_reason += "；"
+                explanation_reason += "不同政策方案下自付差异悬殊，需解释方案差异"
+
+            summary = MultiPolicyPatientSummary(
+                patient_id=pid,
+                patient_name=patient.name,
+                insurance_type=patient.insurance_type.value,
+                record_count=record_count,
+                baseline_total_self=round(baseline_total_self, 2),
+                baseline_total_fund=round(baseline_total_fund, 2),
+                policy_metrics=policy_metrics,
+                best_policy=best_policy,
+                worst_policy=worst_policy,
+                self_diff_range=self_diff_range,
+                fund_diff_range=fund_diff_range,
+                abnormal_fluctuation=abnormal_fluctuation,
+                fluctuation_reason=fluctuation_reason,
+                key_explanation_needed=key_explanation_needed,
+                explanation_reason=explanation_reason,
+            )
+            summaries.append(summary)
+
+        return summaries
+
+    def build_drug_summaries(
+        self,
+        all_results: Dict[str, Dict[str, Dict[str, SingleCalculationResult]]],
+    ) -> List[MultiPolicyDrugSummary]:
+        drug_map: Dict[str, MultiPolicyDrugSummary] = {}
+        drug_patients: Dict[str, Set[str]] = defaultdict(set)
+        drug_qty: Dict[str, int] = defaultdict(int)
+
+        baseline_results = all_results[self.baseline_policy_id]
+
+        for rec in self.records:
+            drug = drug_map.get(rec.drug_code)
+            if drug is None:
+                drug_info = self.drugs.get(rec.drug_code)
+                dname = drug_info.drug_name if drug_info else rec.drug_name
+                drug = MultiPolicyDrugSummary(
+                    drug_code=rec.drug_code,
+                    drug_name=dname,
+                )
+                drug_map[rec.drug_code] = drug
+
+            if not rec.is_refund:
+                drug_patients[rec.drug_code].add(rec.patient_id)
+                drug_qty[rec.drug_code] += rec.quantity
+            else:
+                drug_qty[rec.drug_code] -= rec.quantity
+
+            br = baseline_results.get(rec.patient_id, {}).get(rec.record_id)
+            if br:
+                drug.baseline_fund += br.fund_amount
+
+            for policy_id in self.comparison_policy_ids:
+                p_results = all_results.get(policy_id, {})
+                r = p_results.get(rec.patient_id, {}).get(rec.record_id)
+                if r:
+                    drug.policy_fund[policy_id] = drug.policy_fund.get(policy_id, 0.0) + r.fund_amount
+
+        for dcode, drug in drug_map.items():
+            drug.patient_count = len(drug_patients.get(dcode, set()))
+            drug.total_quantity = drug_qty.get(dcode, 0)
+            drug.baseline_fund = round(drug.baseline_fund, 2)
+            for pid in self.comparison_policy_ids:
+                pf = round(drug.policy_fund.get(pid, 0.0), 2)
+                drug.policy_fund[pid] = pf
+                drug.policy_fund_diff[pid] = round(pf - drug.baseline_fund, 2)
+            diffs = list(drug.policy_fund_diff.values())
+            if diffs:
+                drug.max_fund_diff = round(max(diffs), 2)
+                drug.min_fund_diff = round(min(diffs), 2)
+                drug.fund_volatility = round(self._calc_std(diffs), 2)
+
+        return sorted(
+            drug_map.values(),
+            key=lambda d: d.fund_volatility,
+            reverse=True,
+        )
+
+    def build_institution_summaries(
+        self,
+        all_results: Dict[str, Dict[str, Dict[str, SingleCalculationResult]]],
+    ) -> List[MultiPolicyInstitutionSummary]:
+        inst_map: Dict[str, MultiPolicyInstitutionSummary] = {}
+        inst_patients: Dict[str, Set[str]] = defaultdict(set)
+        inst_rec_count: Dict[str, int] = defaultdict(int)
+
+        baseline_results = all_results[self.baseline_policy_id]
+
+        total_baseline_fund = 0.0
+        total_policy_fund: Dict[str, float] = defaultdict(float)
+
+        for rec in self.records:
+            inst = inst_map.get(rec.institution_id)
+            if inst is None:
+                inst_info = self.institutions.get(rec.institution_id)
+                iname = inst_info.institution_name if inst_info else rec.institution_id
+                level = inst_info.level if inst_info else "secondary"
+                inst = MultiPolicyInstitutionSummary(
+                    institution_id=rec.institution_id,
+                    institution_name=iname,
+                    level=level,
+                )
+                inst_map[rec.institution_id] = inst
+
+            if not rec.is_refund:
+                inst_patients[rec.institution_id].add(rec.patient_id)
+                inst_rec_count[rec.institution_id] += 1
+
+            br = baseline_results.get(rec.patient_id, {}).get(rec.record_id)
+            if br:
+                inst.baseline_fund += br.fund_amount
+                total_baseline_fund += br.fund_amount
+
+            for policy_id in self.comparison_policy_ids:
+                p_results = all_results.get(policy_id, {})
+                r = p_results.get(rec.patient_id, {}).get(rec.record_id)
+                if r:
+                    inst.policy_fund[policy_id] = inst.policy_fund.get(policy_id, 0.0) + r.fund_amount
+                    total_policy_fund[policy_id] += r.fund_amount
+
+        level_map = {"primary": "一级", "secondary": "二级", "tertiary": "三级"}
+
+        for iid, inst in inst_map.items():
+            inst.patient_count = len(inst_patients.get(iid, set()))
+            inst.record_count = inst_rec_count.get(iid, 0)
+            inst.level = level_map.get(inst.level, inst.level)
+            inst.baseline_fund = round(inst.baseline_fund, 2)
+
+            if total_baseline_fund > 0:
+                inst.fund_share_baseline[self.baseline_policy_id] = round(
+                    inst.baseline_fund / total_baseline_fund, 4
+                )
+
+            share_changes = []
+            for pid in self.comparison_policy_ids:
+                pf = round(inst.policy_fund.get(pid, 0.0), 2)
+                inst.policy_fund[pid] = pf
+                inst.policy_fund_diff[pid] = round(pf - inst.baseline_fund, 2)
+                tpf = total_policy_fund.get(pid, 0.0)
+                if tpf > 0:
+                    share = round(pf / tpf, 4)
+                    inst.policy_fund_share[pid] = {iid: share}
+                    base_share = inst.fund_share_baseline.get(self.baseline_policy_id, 0.0)
+                    change = abs(share - base_share)
+                    share_changes.append(change)
+
+            if share_changes:
+                inst.share_change_max = round(max(share_changes), 4)
+
+        return sorted(
+            inst_map.values(),
+            key=lambda i: i.share_change_max,
+            reverse=True,
+        )
+
+    def build_policy_metrics(
+        self,
+        patient_summaries: List[MultiPolicyPatientSummary],
+        drug_summaries: List[MultiPolicyDrugSummary],
+        institution_summaries: List[MultiPolicyInstitutionSummary],
+    ) -> Dict[str, PolicyVersionMetrics]:
+        metrics_map: Dict[str, PolicyVersionMetrics] = {}
+
+        for policy_id in self.policy_id_to_name.keys():
+            pname = self.policy_id_to_name[policy_id]
+            if policy_id == self.baseline_policy_id:
+                metrics_map[policy_id] = PolicyVersionMetrics(
+                    policy_name=pname,
+                    policy_id=policy_id,
+                    total_patients=len(patient_summaries),
+                )
+                continue
+
+            self_reductions = []
+            fund_increases = []
+            beneficiary_count = 0
+
+            for ps in patient_summaries:
+                pm = ps.policy_metrics.get(policy_id)
+                if pm:
+                    self_reductions.append(pm.self_reduction_rate)
+                    fund_increases.append(pm.fund_vs_baseline_diff)
+                    if pm.is_beneficiary:
+                        beneficiary_count += 1
+
+            total_fund_vs_baseline = round(sum(fund_increases), 2)
+            avg_self_reduction = round(
+                sum(self_reductions) / len(self_reductions), 4
+            ) if self_reductions else 0.0
+            self_reduction_std = round(self._calc_std(self_reductions), 4)
+            fund_increase_std = round(self._calc_std(fund_increases), 2)
+
+            abnormal_count = sum(
+                1 for ps in patient_summaries if ps.abnormal_fluctuation
+            )
+            key_pop_count = sum(
+                1 for ps in patient_summaries if ps.key_explanation_needed
+            )
+
+            high_cost_drugs = [
+                d for d in drug_summaries if d.baseline_fund > 5000
+            ]
+            if high_cost_drugs:
+                drug_vols = [
+                    d.fund_volatility / max(abs(d.baseline_fund), 1)
+                    for d in high_cost_drugs
+                ]
+                high_cost_drug_volatility = round(
+                    sum(drug_vols) / len(drug_vols), 4
+                )
+            else:
+                high_cost_drug_volatility = 0.0
+
+            diversion_index = round(
+                sum(i.share_change_max for i in institution_summaries), 4
+            )
+
+            stability_score = 0.0
+            if self_reduction_std <= 0.05:
+                stability_score += 30
+            elif self_reduction_std <= 0.1:
+                stability_score += 20
+            elif self_reduction_std <= 0.2:
+                stability_score += 10
+
+            if high_cost_drug_volatility <= 0.05:
+                stability_score += 25
+            elif high_cost_drug_volatility <= 0.1:
+                stability_score += 15
+            elif high_cost_drug_volatility <= 0.2:
+                stability_score += 5
+
+            if diversion_index <= 0.05:
+                stability_score += 25
+            elif diversion_index <= 0.1:
+                stability_score += 15
+            elif diversion_index <= 0.2:
+                stability_score += 5
+
+            if abnormal_count <= len(patient_summaries) * 0.05:
+                stability_score += 20
+            elif abnormal_count <= len(patient_summaries) * 0.1:
+                stability_score += 10
+
+            fund_risk_score = 0.0
+            if total_fund_vs_baseline > 0:
+                total_baseline_fund = sum(ps.baseline_total_fund for ps in patient_summaries)
+                if total_baseline_fund > 0:
+                    growth_rate = total_fund_vs_baseline / total_baseline_fund
+                    if growth_rate <= 0.05:
+                        fund_risk_score += 35
+                    elif growth_rate <= 0.1:
+                        fund_risk_score += 25
+                    elif growth_rate <= 0.2:
+                        fund_risk_score += 15
+                    else:
+                        fund_risk_score += 5
+
+            if fund_increase_std <= 500:
+                fund_risk_score += 35
+            elif fund_increase_std <= 1500:
+                fund_risk_score += 25
+            elif fund_increase_std <= 3000:
+                fund_risk_score += 15
+
+            if key_pop_count <= len(patient_summaries) * 0.1:
+                fund_risk_score += 30
+            elif key_pop_count <= len(patient_summaries) * 0.2:
+                fund_risk_score += 20
+
+            stability_score = min(stability_score, 100)
+            fund_risk_score = min(fund_risk_score, 100)
+            overall_score = round(stability_score * 0.5 + fund_risk_score * 0.5, 2)
+            beneficiary_rate = round(
+                beneficiary_count / len(patient_summaries), 4
+            ) if patient_summaries else 0.0
+
+            metrics_map[policy_id] = PolicyVersionMetrics(
+                policy_name=pname,
+                policy_id=policy_id,
+                total_patients=len(patient_summaries),
+                beneficiary_count=beneficiary_count,
+                beneficiary_rate=beneficiary_rate,
+                total_fund_vs_baseline=total_fund_vs_baseline,
+                avg_self_reduction=avg_self_reduction,
+                self_reduction_std=self_reduction_std,
+                fund_increase_std=fund_increase_std,
+                abnormal_case_count=abnormal_count,
+                key_population_count=key_pop_count,
+                high_cost_drug_volatility=high_cost_drug_volatility,
+                institution_diversion_index=diversion_index,
+                stability_score=stability_score,
+                fund_risk_score=fund_risk_score,
+                overall_score=overall_score,
+            )
+
+        return metrics_map
+
+    def build_final_report(
+        self,
+        all_results: Dict[str, Dict[str, Dict[str, SingleCalculationResult]]],
+    ) -> MultiPolicyFinalReport:
+        patient_summaries = self.build_patient_summaries(all_results)
+        drug_summaries = self.build_drug_summaries(all_results)
+        institution_summaries = self.build_institution_summaries(all_results)
+        policy_metrics = self.build_policy_metrics(
+            patient_summaries, drug_summaries, institution_summaries
+        )
+
+        comparison_ids = [
+            pid for pid in self.policy_id_to_name.keys()
+            if pid != self.baseline_policy_id
+        ]
+        policy_rankings = sorted(
+            comparison_ids,
+            key=lambda pid: policy_metrics[pid].overall_score,
+            reverse=True,
+        )
+
+        self_pay_change_matrix: Dict[str, Dict[str, float]] = {}
+        for ps in patient_summaries:
+            row: Dict[str, float] = {}
+            for pid in self.policy_id_to_name.keys():
+                pm = ps.policy_metrics.get(pid)
+                if pm:
+                    row[pid] = pm.self_vs_baseline_diff
+            self_pay_change_matrix[ps.patient_id] = row
+
+        report = MultiPolicyFinalReport(
+            baseline_policy_name=self.policy_id_to_name[self.baseline_policy_id],
+            comparison_policy_names=[
+                self.policy_id_to_name[pid] for pid in comparison_ids
+            ],
+            policy_metrics=policy_metrics,
+            policy_rankings=policy_rankings,
+            patient_breakdown=sorted(patient_summaries, key=lambda p: p.patient_id),
+            drug_breakdown=drug_summaries,
+            institution_breakdown=institution_summaries,
+            patients_needing_explanation=sorted(
+                [p for p in patient_summaries if p.key_explanation_needed],
+                key=lambda p: p.baseline_total_self,
+                reverse=True,
+            ),
+            high_volatility_drugs=[
+                d for d in drug_summaries if d.fund_volatility > 100
+            ][:10],
+            institution_diversion_detail=[
+                i for i in institution_summaries if i.share_change_max > 0.01
+            ][:10],
+            self_pay_change_matrix=self_pay_change_matrix,
             calculation_timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
 
