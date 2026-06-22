@@ -77,13 +77,6 @@ class ReimbursementEngine:
                 result.calculation_path = "全额自付（无政策配置）"
                 return result
 
-            if record.is_refund and record.related_record_id:
-                orig_result = self._reverse_calculate(record)
-                result.self_amount = orig_result.self_amount
-                result.fund_amount = orig_result.fund_amount
-                result.calculation_path = "退费冲正（关联原记录）"
-                return result
-
             drug = self.drugs.get(record.drug_code)
             if drug is None or not drug.is_insured:
                 result.self_amount = record.total_amount
@@ -112,10 +105,11 @@ class ReimbursementEngine:
                 fund = record.total_amount * sep_rate
                 result.fund_amount = fund
                 result.self_amount = record.total_amount - fund
-                accum.separate_pay_fund += fund
+                result.separate_pay_applied = fund
+                result.is_separate_pay = True
                 calc_path.append(f"单独支付（比例{sep_rate:.0%}）")
                 result.calculation_path = " | ".join(calc_path)
-                self._update_accumulation(accum, record, result)
+                self._apply_accumulation_delta(accum, record, result)
                 return result
 
             if has_special_op and disease_match and disease_match.special_outpatient:
@@ -139,12 +133,12 @@ class ReimbursementEngine:
                 result.rate_applied = special_rate
                 result.fund_amount = actual_fund
                 result.self_amount = record.total_amount - actual_fund
+                result.special_fund_applied = actual_fund
+                result.is_special_outpatient = True
 
                 if special_limit_remaining <= potential_fund:
                     result.limit_hit = True
 
-                accum.deductible_reached += deductible_amount
-                accum.special_fund_paid += actual_fund
                 calc_path.append(
                     f"门诊特殊病种（起付线${deductible_amount:.2f}，比例{special_rate:.0%}"
                 )
@@ -152,7 +146,7 @@ class ReimbursementEngine:
                     calc_path[-1] += "，触达限额"
                 calc_path[-1] += "）"
                 result.calculation_path = " | ".join(calc_path)
-                self._update_accumulation(accum, record, result)
+                self._apply_accumulation_delta(accum, record, result)
                 return result
 
             general_deduct_remaining = max(
@@ -175,11 +169,11 @@ class ReimbursementEngine:
             result.rate_applied = level_rate
             result.fund_amount = actual_fund
             result.self_amount = record.total_amount - actual_fund
+            result.is_general_outpatient = True
 
             if annual_limit_remaining <= potential_fund:
                 result.limit_hit = True
 
-            accum.deductible_reached += deductible_amount
             calc_path.append(
                 f"普通门诊（起付线${deductible_amount:.2f}，比例{level_rate:.0%}"
             )
@@ -187,7 +181,7 @@ class ReimbursementEngine:
                 calc_path[-1] += "，触达年度限额"
             calc_path[-1] += f"，机构等级：{inst_level}）"
             result.calculation_path = " | ".join(calc_path)
-            self._update_accumulation(accum, record, result)
+            self._apply_accumulation_delta(accum, record, result)
             return result
 
         except Exception as e:
@@ -196,40 +190,64 @@ class ReimbursementEngine:
             result.calculation_path = "全额自付（计算错误）"
             return result
 
-    def _update_accumulation(
+    def _apply_accumulation_delta(
         self,
         accum: AnnualAccumulation,
         record: PharmacyRecord,
         result: SingleCalculationResult,
     ):
-        multiplier = -1.0 if record.is_refund else 1.0
-        accum.total_amount += record.total_amount * multiplier
-        accum.fund_paid += result.fund_amount * multiplier
-        accum.self_paid += result.self_amount * multiplier
+        accum.total_amount += result.total_amount
+        accum.fund_paid += result.fund_amount
+        accum.self_paid += result.self_amount
+        accum.deductible_reached += result.deductible_applied
+        accum.special_fund_paid += result.special_fund_applied
+        accum.separate_pay_fund += result.separate_pay_applied
 
         inst_id = record.institution_id
         accum.institution_totals[inst_id] = (
             accum.institution_totals.get(inst_id, 0.0)
-            + record.total_amount * multiplier
+            + result.total_amount
         )
         accum.institution_fund[inst_id] = (
             accum.institution_fund.get(inst_id, 0.0)
-            + result.fund_amount * multiplier
+            + result.fund_amount
         )
 
-    def _reverse_calculate(
-        self, refund_record: PharmacyRecord
+    def _build_refund_result(
+        self,
+        record: PharmacyRecord,
+        orig_result: Optional[SingleCalculationResult],
     ) -> SingleCalculationResult:
+        if orig_result is None:
+            return SingleCalculationResult(
+                patient_id=record.patient_id,
+                record_id=record.record_id,
+                policy_name=self.policy.name,
+                total_amount=-record.total_amount,
+                self_amount=-record.total_amount,
+                fund_amount=0.0,
+                deductible_applied=0.0,
+                rate_applied=0.0,
+                calculation_path="退费冲正（未找到原记录，按全额退费）",
+                error_msg="未找到关联的原记录",
+            )
+
         return SingleCalculationResult(
-            patient_id=refund_record.patient_id,
-            record_id=refund_record.record_id,
+            patient_id=record.patient_id,
+            record_id=record.record_id,
             policy_name=self.policy.name,
-            total_amount=refund_record.total_amount,
-            self_amount=-refund_record.self_amount,
-            fund_amount=-refund_record.fund_amount,
-            deductible_applied=0.0,
-            rate_applied=0.0,
-            calculation_path="退费冲正（反向）",
+            total_amount=-orig_result.total_amount,
+            self_amount=-orig_result.self_amount,
+            fund_amount=-orig_result.fund_amount,
+            deductible_applied=-orig_result.deductible_applied,
+            rate_applied=orig_result.rate_applied,
+            limit_hit=False,
+            calculation_path="退费冲正（关联原记录）",
+            special_fund_applied=-orig_result.special_fund_applied,
+            separate_pay_applied=-orig_result.separate_pay_applied,
+            is_separate_pay=orig_result.is_separate_pay,
+            is_special_outpatient=orig_result.is_special_outpatient,
+            is_general_outpatient=orig_result.is_general_outpatient,
         )
 
     def calculate_patient(
@@ -241,14 +259,15 @@ class ReimbursementEngine:
         for record in sorted_records:
             year = record.transaction_date.year
             accum = self._get_accumulation(patient.patient_id, year)
-            result = self.calculate_single_record(record, patient)
-            results[record.record_id] = result
 
-            if record.is_refund:
-                related_id = record.related_record_id
-                if related_id and related_id in results:
-                    orig = results[related_id]
-                    pass
+            if record.is_refund and record.related_record_id:
+                orig_result = results.get(record.related_record_id)
+                result = self._build_refund_result(record, orig_result)
+                self._apply_accumulation_delta(accum, record, result)
+            else:
+                result = self.calculate_single_record(record, patient)
+
+            results[record.record_id] = result
 
         return results
 

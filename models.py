@@ -171,6 +171,11 @@ class SingleCalculationResult:
     limit_hit: bool = False
     calculation_path: str = ""
     error_msg: str = ""
+    special_fund_applied: float = 0.0
+    separate_pay_applied: float = 0.0
+    is_separate_pay: bool = False
+    is_special_outpatient: bool = False
+    is_general_outpatient: bool = False
 
 
 @dataclass

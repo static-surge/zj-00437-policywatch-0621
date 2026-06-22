@@ -184,8 +184,6 @@ class AnalysisAggregator:
         drug_qty: Dict[str, int] = defaultdict(int)
 
         for rec in self.records:
-            if rec.is_refund:
-                continue
             drug = drug_map.get(rec.drug_code)
             if drug is None:
                 drug_info = self.drugs.get(rec.drug_code)
@@ -196,8 +194,11 @@ class AnalysisAggregator:
                 )
                 drug_map[rec.drug_code] = drug
 
-            drug_patients[rec.drug_code].add(rec.patient_id)
-            drug_qty[rec.drug_code] += rec.quantity
+            if not rec.is_refund:
+                drug_patients[rec.drug_code].add(rec.patient_id)
+                drug_qty[rec.drug_code] += rec.quantity
+            else:
+                drug_qty[rec.drug_code] -= rec.quantity
 
             old_r = old_results.get(rec.patient_id, {}).get(rec.record_id)
             new_r = new_results.get(rec.patient_id, {}).get(rec.record_id)
@@ -229,8 +230,6 @@ class AnalysisAggregator:
         disease_patients: Dict[str, Set[str]] = defaultdict(set)
 
         for rec in self.records:
-            if rec.is_refund:
-                continue
             dcode = rec.disease_code
             if not dcode:
                 continue
@@ -244,7 +243,8 @@ class AnalysisAggregator:
                 )
                 disease_map[dcode] = disease
 
-            disease_patients[dcode].add(rec.patient_id)
+            if not rec.is_refund:
+                disease_patients[dcode].add(rec.patient_id)
 
             old_r = old_results.get(rec.patient_id, {}).get(rec.record_id)
             new_r = new_results.get(rec.patient_id, {}).get(rec.record_id)
@@ -272,8 +272,6 @@ class AnalysisAggregator:
         inst_rec_count: Dict[str, int] = defaultdict(int)
 
         for rec in self.records:
-            if rec.is_refund:
-                continue
             inst = inst_map.get(rec.institution_id)
             if inst is None:
                 inst_info = self.institutions.get(rec.institution_id)
@@ -286,8 +284,9 @@ class AnalysisAggregator:
                 )
                 inst_map[rec.institution_id] = inst
 
-            inst_patients[rec.institution_id].add(rec.patient_id)
-            inst_rec_count[rec.institution_id] += 1
+            if not rec.is_refund:
+                inst_patients[rec.institution_id].add(rec.patient_id)
+                inst_rec_count[rec.institution_id] += 1
 
             old_r = old_results.get(rec.patient_id, {}).get(rec.record_id)
             new_r = new_results.get(rec.patient_id, {}).get(rec.record_id)
